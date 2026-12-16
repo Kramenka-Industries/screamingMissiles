@@ -82,17 +82,7 @@ namespace AIM9XMod.Patches
         /// </summary>
         private static float GetTotalIRIntensity(Unit unit)
         {
-            if (unit == null) return 0f;
-            var sources = Traverse.Create(unit).Field("IRSources").GetValue<List<IRSource>>();
-            if (sources == null) return 0f;
-
-            float total = 0f;
-            for (int i = 0; i < sources.Count; i++)
-            {
-                if (sources[i] != null && !sources[i].flare)
-                    total += sources[i].intensity;
-            }
-            return total;
+            return IrSourceAccess.GetTotalIntensity(unit);
         }
 
         private static void CleanupMissile(int id)

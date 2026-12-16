@@ -10,7 +10,19 @@ namespace AIM9XMod.Services
 {
     internal sealed class SeekerCueService : MonoBehaviour
     {
+        private const float FlareConeScanIntervalSeconds = 0.12f;
+        private const float InFlightScanIntervalSeconds = 0.08f;
+
         private readonly List<Unit> _scratchCandidates = new List<Unit>(128);
+
+        // Reused frame buffers so the per-frame cue path does not allocate.
+        private readonly List<Unit> _assignableTargets = new List<Unit>(16);
+        private static readonly Dictionary<int, bool> IrPrefabLookup = new Dictionary<int, bool>(32);
+        private float _nextFlareConeScanTime;
+        private Vector3 _lastFlareConeOrigin;
+        private bool _lastFlareInCone;
+        private float _nextInFlightScanTime;
+        private int _cachedInFlightCount;
 
         private AudioSource _standbySource;
         private AudioSource _lockSource;
@@ -314,7 +326,7 @@ namespace AIM9XMod.Services
                 return;
             }
 
-            int inFlightCount = CountActiveLaunchedIrMissiles(ownAircraft);
+            int inFlightCount = GetActiveInFlightIrMissileCount(ownAircraft);
             if (inFlightCount > _lastInFlightIrCount)
                 _launchMuteUntil = Time.unscaledTime + Mathf.Max(0f, Plugin.LaunchMuteSeconds.Value);
 
@@ -471,8 +483,10 @@ namespace AIM9XMod.Services
                 _configuredGrowlVolume = 0.6f;
         }
 
-        private static List<Unit> GetLaunchAssignableTargets(Aircraft ownAircraft, WeaponStation ws)
+        private List<Unit> GetLaunchAssignableTargets(Aircraft ownAircraft, WeaponStation ws)
         {
+            _assignableTargets.Clear();
+
             if (ownAircraft == null || ws == null || ws.Ammo <= 0)
                 return null;
 
@@ -490,12 +504,10 @@ namespace AIM9XMod.Services
             Vector3 ownForward = ownAircraft.transform.forward;
 
             FactionHQ ownHq = ownAircraft.NetworkHQ;
-            var selected = new List<Unit>(Mathf.Min(maxAssignable, hudTargets.Count));
-            var seen = new HashSet<PersistentID>();
 
             // Index 0 is the primary (diamond-marked) target, and SalvoFire launches targets
             // in list order 0..n-1 — walk forward so diamonds map to launch order.
-            for (int i = 0; i < hudTargets.Count && selected.Count < maxAssignable; i++)
+            for (int i = 0; i < hudTargets.Count && _assignableTargets.Count < maxAssignable; i++)
             {
                 Unit candidate = hudTargets[i];
                 if (!IsValidTarget(candidate, ownAircraft, ownHq))
@@ -505,13 +517,42 @@ namespace AIM9XMod.Services
                 if (Vector3.Angle(ownForward, toCandidate) > offBoresightAngle)
                     continue;
 
-                if (!seen.Add(candidate.persistentID))
+                if (ContainsUnit(_assignableTargets, candidate))
                     continue;
 
-                selected.Add(candidate);
+                _assignableTargets.Add(candidate);
             }
 
-            return selected.Count > 0 ? selected : null;
+            return _assignableTargets.Count > 0 ? _assignableTargets : null;
+        }
+
+        private static bool ContainsUnit(List<Unit> list, Unit candidate)
+        {
+            PersistentID id = candidate.persistentID;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] != null && list[i].persistentID == id)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// True when the weapon prefab carries an IR seeker. GetComponentInChildren is not free
+        /// and this is evaluated every frame for the currently selected station, so the answer
+        /// is cached per prefab instance.
+        /// </summary>
+        private static bool HasIrSeekerPrefab(GameObject prefab)
+        {
+            int id = prefab.GetInstanceID();
+            bool hasSeeker;
+            if (IrPrefabLookup.TryGetValue(id, out hasSeeker))
+                return hasSeeker;
+
+            hasSeeker = prefab.GetComponentInChildren<IRSeeker>(true) != null;
+            IrPrefabLookup[id] = hasSeeker;
+            return hasSeeker;
         }
 
         private static bool TryGetPlayerIrContext(out Aircraft ownAircraft, out WeaponStation ws, out Vector3 viewDirection)
@@ -534,7 +575,7 @@ namespace AIM9XMod.Services
             if (ws == null || ws.Ammo <= 0 || ws.WeaponInfo == null || ws.WeaponInfo.weaponPrefab == null)
                 return false;
 
-            if (ws.WeaponInfo.weaponPrefab.GetComponentInChildren<IRSeeker>(true) == null)
+            if (!HasIrSeekerPrefab(ws.WeaponInfo.weaponPrefab))
                 return false;
 
             var cam = ResolveCameraStatic();
@@ -610,19 +651,38 @@ namespace AIM9XMod.Services
             return ResolveCameraStatic();
         }
 
-        private static Camera ResolveCameraStatic()
+        private static int _cameraCacheFrame = -1;
+        private static Camera _cameraCache;
+
+        /// <summary>
+        /// Shared camera lookup for the cue service and the overlay. GetComponentInChildren on
+        /// the camera state singleton is too expensive for per-frame (and per-GUI-event) use, so
+        /// the resolved camera is memoised for the current frame and re-resolved if destroyed.
+        /// </summary>
+        internal static Camera ResolveCameraStatic()
         {
+            int frame = Time.frameCount;
+            if (_cameraCacheFrame == frame && _cameraCache != null)
+                return _cameraCache;
+
+            _cameraCacheFrame = frame;
+            Camera resolved = null;
+
             try
             {
                 var camState = SceneSingleton<CameraStateManager>.i;
                 if (camState != null)
-                    return camState.GetComponentInChildren<Camera>();
+                    resolved = camState.GetComponentInChildren<Camera>();
             }
             catch (Exception)
             {
             }
 
-            return Camera.main;
+            if (resolved == null)
+                resolved = Camera.main;
+
+            _cameraCache = resolved;
+            return resolved;
         }
 
         private static bool IsValidTarget(Unit unit, Aircraft ownAircraft, FactionHQ ownHq)
@@ -931,74 +991,109 @@ namespace AIM9XMod.Services
             return true;
         }
 
+        // Reflection sweeps run every frame while a station is selected, so the candidate
+        // member lists are built once per type instead of calling GetFields/GetProperties/
+        // GetMethods (each allocates) on every frame.
+        private static readonly Dictionary<Type, MemberInfo[]> TargetMemberCache = new Dictionary<Type, MemberInfo[]>();
+        private static readonly Dictionary<Type, MemberInfo[]> LockFlagMemberCache = new Dictionary<Type, MemberInfo[]>();
+        private const BindingFlags MemberLookupFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        private static MemberInfo[] GetTargetMembers(Type type)
+        {
+            MemberInfo[] cached;
+            if (TargetMemberCache.TryGetValue(type, out cached))
+                return cached;
+
+            var members = new List<MemberInfo>(16);
+
+            FieldInfo[] fields = type.GetFields(MemberLookupFlags);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (IsLikelyTargetMemberName(fields[i].Name))
+                    members.Add(fields[i]);
+            }
+
+            PropertyInfo[] properties = type.GetProperties(MemberLookupFlags);
+            for (int i = 0; i < properties.Length; i++)
+            {
+                var prop = properties[i];
+                if (prop.CanRead && prop.GetIndexParameters().Length == 0 && IsLikelyTargetMemberName(prop.Name))
+                    members.Add(prop);
+            }
+
+            MethodInfo[] methods = type.GetMethods(MemberLookupFlags);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                var method = methods[i];
+                if (method.GetParameters().Length == 0 && method.ReturnType != typeof(void) && IsLikelyTargetMemberName(method.Name))
+                    members.Add(method);
+            }
+
+            MemberInfo[] result = members.ToArray();
+            TargetMemberCache[type] = result;
+            return result;
+        }
+
+        private static MemberInfo[] GetLockFlagMembers(Type type)
+        {
+            MemberInfo[] cached;
+            if (LockFlagMemberCache.TryGetValue(type, out cached))
+                return cached;
+
+            var members = new List<MemberInfo>(8);
+
+            FieldInfo[] fields = type.GetFields(MemberLookupFlags);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (fields[i].FieldType == typeof(bool) && IsLikelyLockFlagName(fields[i].Name))
+                    members.Add(fields[i]);
+            }
+
+            PropertyInfo[] properties = type.GetProperties(MemberLookupFlags);
+            for (int i = 0; i < properties.Length; i++)
+            {
+                var prop = properties[i];
+                if (prop.CanRead && prop.GetIndexParameters().Length == 0 && prop.PropertyType == typeof(bool) && IsLikelyLockFlagName(prop.Name))
+                    members.Add(prop);
+            }
+
+            MethodInfo[] methods = type.GetMethods(MemberLookupFlags);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                var method = methods[i];
+                if (method.ReturnType == typeof(bool) && method.GetParameters().Length == 0 && IsLikelyLockFlagName(method.Name))
+                    members.Add(method);
+            }
+
+            MemberInfo[] result = members.ToArray();
+            LockFlagMemberCache[type] = result;
+            return result;
+        }
+
         private static bool TryGetTargetViaReflectionSweep(object source, Aircraft ownAircraft, FactionHQ ownHq, out Unit target)
         {
             target = null;
             if (source == null)
                 return false;
 
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             Type type = source.GetType();
+            MemberInfo[] members = GetTargetMembers(type);
 
-            var fields = type.GetFields(flags);
-            for (int i = 0; i < fields.Length; i++)
+            for (int i = 0; i < members.Length; i++)
             {
-                var field = fields[i];
-                if (!IsLikelyTargetMemberName(field.Name))
-                    continue;
+                MemberInfo member = members[i];
 
                 object raw;
-                try { raw = field.GetValue(source); }
-                catch (Exception) { continue; }
+                if (!TryReadMemberValue(source, member, out raw))
+                    continue;
 
                 Unit candidate;
                 if (TryResolveUnit(raw, out candidate) && IsValidTarget(candidate, ownAircraft, ownHq))
                 {
                     target = candidate;
-                    TraceResolver("reflect-field-" + type.Name + "-" + field.Name,
-                        "Target resolved via field " + type.Name + "." + field.Name + " -> " + candidate.unitName);
-                    return true;
-                }
-            }
-
-            var properties = type.GetProperties(flags);
-            for (int i = 0; i < properties.Length; i++)
-            {
-                var prop = properties[i];
-                if (!prop.CanRead || prop.GetIndexParameters().Length != 0 || !IsLikelyTargetMemberName(prop.Name))
-                    continue;
-
-                object raw;
-                try { raw = prop.GetValue(source, null); }
-                catch (Exception) { continue; }
-
-                Unit candidate;
-                if (TryResolveUnit(raw, out candidate) && IsValidTarget(candidate, ownAircraft, ownHq))
-                {
-                    target = candidate;
-                    TraceResolver("reflect-prop-" + type.Name + "-" + prop.Name,
-                        "Target resolved via property " + type.Name + "." + prop.Name + " -> " + candidate.unitName);
-                    return true;
-                }
-            }
-
-            var methods = type.GetMethods(flags);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                var method = methods[i];
-                if (method.GetParameters().Length != 0 || !IsLikelyTargetMemberName(method.Name))
-                    continue;
-
-                object raw;
-                try { raw = method.Invoke(source, null); }
-                catch (Exception) { continue; }
-
-                Unit candidate;
-                if (TryResolveUnit(raw, out candidate) && IsValidTarget(candidate, ownAircraft, ownHq))
-                {
-                    target = candidate;
-                    TraceResolver("reflect-method-" + type.Name + "-" + method.Name,
-                        "Target resolved via method " + type.Name + "." + method.Name + "() -> " + candidate.unitName);
+                    string kind = member is FieldInfo ? "field" : (member is PropertyInfo ? "prop" : "method");
+                    TraceResolver("reflect-" + kind + "-" + type.Name + "-" + member.Name,
+                        "Target resolved via " + kind + " " + type.Name + "." + member.Name + " -> " + candidate.unitName);
                     return true;
                 }
             }
@@ -1011,58 +1106,19 @@ namespace AIM9XMod.Services
             if (source == null)
                 return false;
 
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             Type type = source.GetType();
+            MemberInfo[] members = GetLockFlagMembers(type);
 
-            var fields = type.GetFields(flags);
-            for (int i = 0; i < fields.Length; i++)
+            for (int i = 0; i < members.Length; i++)
             {
-                var field = fields[i];
-                if (field.FieldType != typeof(bool) || !IsLikelyLockFlagName(field.Name))
+                MemberInfo member = members[i];
+
+                object raw;
+                if (!TryReadMemberValue(source, member, out raw))
                     continue;
 
-                try
-                {
-                    if ((bool)field.GetValue(source))
-                        return true;
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            var properties = type.GetProperties(flags);
-            for (int i = 0; i < properties.Length; i++)
-            {
-                var prop = properties[i];
-                if (!prop.CanRead || prop.GetIndexParameters().Length != 0 || prop.PropertyType != typeof(bool) || !IsLikelyLockFlagName(prop.Name))
-                    continue;
-
-                try
-                {
-                    if ((bool)prop.GetValue(source, null))
-                        return true;
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            var methods = type.GetMethods(flags);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                var method = methods[i];
-                if (method.ReturnType != typeof(bool) || method.GetParameters().Length != 0 || !IsLikelyLockFlagName(method.Name))
-                    continue;
-
-                try
-                {
-                    if ((bool)method.Invoke(source, null))
-                        return true;
-                }
-                catch (Exception)
-                {
-                }
+                if (raw is bool && (bool)raw)
+                    return true;
             }
 
             return false;
@@ -1223,27 +1279,39 @@ namespace AIM9XMod.Services
 
         private static float GetTotalIRIntensity(Unit unit)
         {
-            if (unit == null)
-                return 0f;
-
-            var sources = HarmonyLib.Traverse.Create(unit).Field("IRSources").GetValue<List<IRSource>>();
-            if (sources == null)
-                return 0f;
-
-            float total = 0f;
-            for (int i = 0; i < sources.Count; i++)
-            {
-                var source = sources[i];
-                if (source != null && !source.flare)
-                    total += source.intensity;
-            }
-
-            return total;
+            return IrSourceAccess.GetTotalIntensity(unit);
         }
 
         private static float ComputeCueStrength(CueTargetInfo cue)
         {
             return SeekerCueMath.ComputeCueStrength(cue.angleDeg, cue.heat, cue.distance);
+        }
+
+        /// <summary>
+        /// Throttled in-flight count: walking the whole unit registry and calling EngineOn per
+        /// missile every frame is wasteful for a value that only gates the launch-mute window.
+        /// </summary>
+        private int GetActiveInFlightIrMissileCount(Aircraft ownAircraft)
+        {
+            float now = Time.unscaledTime;
+            if (now < _nextInFlightScanTime)
+                return _cachedInFlightCount;
+
+            _nextInFlightScanTime = now + InFlightScanIntervalSeconds;
+            _cachedInFlightCount = CountActiveLaunchedIrMissiles(ownAircraft);
+            return _cachedInFlightCount;
+        }
+
+        private static bool IsIrMissile(Missile missile)
+        {
+            try
+            {
+                return missile.GetSeekerType() == "IR";
+            }
+            catch (Exception)
+            {
+                return missile.GetComponent<IRSeeker>() != null;
+            }
         }
 
         private static int CountActiveLaunchedIrMissiles(Aircraft ownAircraft)
@@ -1268,7 +1336,7 @@ namespace AIM9XMod.Services
                 if (missile.owner.persistentID != ownId)
                     continue;
 
-                if (missile.GetComponent<IRSeeker>() == null)
+                if (!IsIrMissile(missile))
                     continue;
 
                 bool engineOn = false;
@@ -1291,7 +1359,21 @@ namespace AIM9XMod.Services
             return count;
         }
 
-        private static bool HasFlareInDetectionCone(Vector3 origin, Vector3 viewDir, float maxRange, float coneHalfAngle)
+        private bool HasFlareInDetectionCone(Vector3 origin, Vector3 viewDir, float maxRange, float coneHalfAngle)
+        {
+            // Unit count is small but this runs every frame and does a linecast per candidate,
+            // so the result is reused for a short interval.
+            float now = Time.unscaledTime;
+            if (now < _nextFlareConeScanTime && (origin - _lastFlareConeOrigin).sqrMagnitude < 25f)
+                return _lastFlareInCone;
+
+            _nextFlareConeScanTime = now + FlareConeScanIntervalSeconds;
+            _lastFlareConeOrigin = origin;
+            _lastFlareInCone = ScanFlareInDetectionCone(origin, viewDir, maxRange, coneHalfAngle);
+            return _lastFlareInCone;
+        }
+
+        private static bool ScanFlareInDetectionCone(Vector3 origin, Vector3 viewDir, float maxRange, float coneHalfAngle)
         {
             for (int i = 0; i < UnitRegistry.allUnits.Count; i++)
             {
@@ -1299,22 +1381,7 @@ namespace AIM9XMod.Services
                 if (unit == null || unit.disabled)
                     continue;
 
-                var sources = HarmonyLib.Traverse.Create(unit).Field("IRSources").GetValue<List<IRSource>>();
-                if (sources == null)
-                    continue;
-
-                bool hasFlareSource = false;
-                for (int j = 0; j < sources.Count; j++)
-                {
-                    var src = sources[j];
-                    if (src != null && src.flare)
-                    {
-                        hasFlareSource = true;
-                        break;
-                    }
-                }
-
-                if (!hasFlareSource)
+                if (!IrSourceAccess.HasFlareSource(unit))
                     continue;
 
                 Vector3 toUnit = unit.transform.position - origin;

@@ -4,8 +4,19 @@ using AIM9XMod.Logic;
 
 namespace AIM9XMod.Services
 {
+    /// <summary>
+    /// IMGUI overlay for the seeker cue: rings, target diamonds and debug readouts.
+    ///
+    /// Drawing is restricted to Repaint events (OnGUI runs for every event, including layout
+    /// and input events) and every shape is a single pre-rendered texture draw instead of a
+    /// loop of rotated 1x1 texture draws, which kept the GUI matrix churn off the hot path.
+    /// </summary>
     internal sealed class SeekerCueOverlay : MonoBehaviour
     {
+        private const int ShapeTextureSize = 96;
+        private const float ShapeThicknessPixels = 3f;
+        private const float DiamondInset = ShapeThicknessPixels / ShapeTextureSize;
+
         private bool _visible;
         private bool _searchMode;
         private bool _targetSlaved;
@@ -18,6 +29,10 @@ namespace AIM9XMod.Services
         private float _viewedOffBoresightAngleDeg;
         private float _selectedMissileOffBoresightAngleDeg;
         private GUIStyle _style;
+
+        private static Texture2D _ringTexture;
+        private static Texture2D _diamondTexture;
+        private static Texture2D _rectTexture;
 
         public void SetCueVisible(bool visible, Unit target, float strength, float detectionRate, bool searchMode, bool targetSlaved, bool viewCenterInCone, bool flareInCone, List<Unit> assignedTargets, float viewedOffBoresightAngleDeg, float selectedMissileOffBoresightAngleDeg)
         {
@@ -44,9 +59,27 @@ namespace AIM9XMod.Services
             }
         }
 
+        private void OnDestroy()
+        {
+            // Textures are static and regenerated lazily, so only release them when the last
+            // overlay goes away (plugin unload).
+            DestroyStaticTextures();
+        }
+
+        private static void DestroyStaticTextures()
+        {
+            if (_ringTexture != null) { Destroy(_ringTexture); _ringTexture = null; }
+            if (_diamondTexture != null) { Destroy(_diamondTexture); _diamondTexture = null; }
+            if (_rectTexture != null) { Destroy(_rectTexture); _rectTexture = null; }
+        }
+
         private void OnGUI()
         {
             if (!_visible)
+                return;
+
+            // OnGUI is called for Layout, Repaint and input events; only Repaint draws.
+            if (Event.current != null && Event.current.type != EventType.Repaint)
                 return;
 
             if (_style == null)
@@ -56,6 +89,8 @@ namespace AIM9XMod.Services
                 _style.fontSize = 14;
                 _style.normal.textColor = new Color(0.1f, 1f, 0.1f, 0.92f);
             }
+
+            EnsureTextures();
 
             float cx = Screen.width * 0.5f;
             float cy = Screen.height * 0.5f;
@@ -171,7 +206,9 @@ namespace AIM9XMod.Services
             if (target == null)
                 return false;
 
-            var cam = Camera.main;
+            // Use the same camera the cue service resolves so overlay markers and cue maths
+            // agree in cockpit / TV camera modes (Camera.main is not always the active camera).
+            var cam = SeekerCueService.ResolveCameraStatic();
             if (cam == null)
                 return false;
 
@@ -190,76 +227,113 @@ namespace AIM9XMod.Services
             return true;
         }
 
-        private static void DrawRing(float cx, float cy, float radius, Color color)
+        private static void EnsureTextures()
         {
-            var previous = GUI.color;
-            GUI.color = color;
+            if (_ringTexture == null)
+                _ringTexture = BuildRingTexture(ShapeTextureSize, ShapeThicknessPixels);
 
-            const int segments = 56;
-            for (int i = 0; i < segments; i++)
+            if (_diamondTexture == null)
+                _diamondTexture = BuildDiamondTexture(ShapeTextureSize, ShapeThicknessPixels);
+
+            if (_rectTexture == null)
+                _rectTexture = BuildSolidTexture();
+        }
+
+        private static Texture2D BuildSolidTexture()
+        {
+            var tex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+            tex.SetPixel(0, 0, Color.white);
+            tex.Apply();
+            return tex;
+        }
+
+        private static Texture2D BuildRingTexture(int size, float thickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
             {
-                float a0 = i * Mathf.PI * 2f / segments;
-                float a1 = (i + 1) * Mathf.PI * 2f / segments;
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp
+            };
 
-                float x0 = cx + Mathf.Cos(a0) * radius;
-                float y0 = cy + Mathf.Sin(a0) * radius;
-                float x1 = cx + Mathf.Cos(a1) * radius;
-                float y1 = cy + Mathf.Sin(a1) * radius;
+            float c = (size - 1) * 0.5f;
+            float radius = c - thickness;
+            var pixels = new Color32[size * size];
 
-                DrawLine(new Vector2(x0, y0), new Vector2(x1, y1), 2f);
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = x - c;
+                    float dy = y - c;
+                    float r = Mathf.Sqrt(dx * dx + dy * dy);
+                    float edge = 1f - Mathf.Clamp01((Mathf.Abs(r - radius) - thickness * 0.5f) / Mathf.Max(thickness * 0.5f, 0.001f));
+                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)(Mathf.Clamp01(edge) * 255f));
+                }
             }
 
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            return tex;
+        }
+
+        private static Texture2D BuildDiamondTexture(int size, float thickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp
+            };
+
+            float c = (size - 1) * 0.5f;
+            float radius = c - thickness;
+            var pixels = new Color32[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    // Manhattan distance gives the 45° diamond outline.
+                    float d = Mathf.Abs(x - c) + Mathf.Abs(y - c);
+                    float edge = 1f - Mathf.Clamp01((Mathf.Abs(d - radius) - thickness * 0.5f) / Mathf.Max(thickness * 0.5f, 0.001f));
+                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)(Mathf.Clamp01(edge) * 255f));
+                }
+            }
+
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            return tex;
+        }
+
+        private static void DrawRing(float cx, float cy, float radius, Color color)
+        {
+            if (_ringTexture == null)
+                return;
+
+            var previous = GUI.color;
+            GUI.color = color;
+            // The ring texture is inset by ShapeThicknessPixels, so inflate the quad slightly
+            // to keep the visible radius equal to the requested one.
+            float drawRadius = radius * 1f / Mathf.Max(0.001f, 1f - DiamondInset);
+            GUI.DrawTexture(new Rect(cx - drawRadius, cy - drawRadius, drawRadius * 2f, drawRadius * 2f), _ringTexture);
             GUI.color = previous;
         }
 
         private static void DrawDiamond(Vector2 center, float radius, Color color)
         {
+            if (_diamondTexture == null)
+                return;
+
             var previous = GUI.color;
             GUI.color = color;
-
-            var top = new Vector2(center.x, center.y - radius);
-            var right = new Vector2(center.x + radius, center.y);
-            var bottom = new Vector2(center.x, center.y + radius);
-            var left = new Vector2(center.x - radius, center.y);
-
-            DrawLine(top, right, 2f);
-            DrawLine(right, bottom, 2f);
-            DrawLine(bottom, left, 2f);
-            DrawLine(left, top, 2f);
-
+            float drawRadius = radius / Mathf.Max(0.001f, 1f - DiamondInset);
+            GUI.DrawTexture(new Rect(center.x - drawRadius, center.y - drawRadius, drawRadius * 2f, drawRadius * 2f), _diamondTexture);
             GUI.color = previous;
-        }
-
-        private static Texture2D _lineTexture;
-        private static Texture2D _rectTexture;
-
-        private static void DrawLine(Vector2 p0, Vector2 p1, float thickness)
-        {
-            if (_lineTexture == null)
-            {
-                _lineTexture = new Texture2D(1, 1, TextureFormat.ARGB32, false);
-                _lineTexture.SetPixel(0, 0, Color.white);
-                _lineTexture.Apply();
-            }
-
-            Vector2 d = p1 - p0;
-            float angle = Mathf.Rad2Deg * Mathf.Atan2(d.y, d.x);
-            float length = d.magnitude;
-
-            Matrix4x4 matrix = GUI.matrix;
-            GUIUtility.RotateAroundPivot(angle, p0);
-            GUI.DrawTexture(new Rect(p0.x, p0.y, length, thickness), _lineTexture);
-            GUI.matrix = matrix;
         }
 
         private static void DrawRect(Rect rect, Color color)
         {
             if (_rectTexture == null)
-            {
-                _rectTexture = new Texture2D(1, 1, TextureFormat.ARGB32, false);
-                _rectTexture.SetPixel(0, 0, Color.white);
-                _rectTexture.Apply();
-            }
+                return;
 
             var previous = GUI.color;
             GUI.color = color;
