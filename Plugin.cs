@@ -11,9 +11,12 @@ namespace AIM9XMod
     [BepInPlugin(PluginGUID, PluginName, PluginVersion)]
     public class Plugin : BaseUnityPlugin
     {
+        // GUID is intentionally not derived from PluginInfo: it is baked into the config file
+        // name (com.modder.aim9xmod.cfg) and changing it would orphan every existing config.
         public const string PluginGUID = "com.modder.aim9xmod";
-        public const string PluginName = "ScreamingMissiles";
-        public const string PluginVersion = "0.7.0";
+        public const string PluginName = PluginInfo.PLUGIN_NAME;
+        // Single source of truth: <Version> in AIM9XMod.csproj (via BepInEx.PluginInfoProps).
+        public const string PluginVersion = PluginInfo.PLUGIN_VERSION;
 
         internal static ManualLogSource Log;
         internal static Harmony HarmonyInstance;

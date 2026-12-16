@@ -77,6 +77,16 @@ namespace AIM9XMod.Patches
                 Plugin.Log.LogInfo("[LOAL-DBG] " + msg);
         }
 
+        // Guard-path diagnostics: these run inside per-frame patches, so they must not repeat
+        // on every missile/tick if the game's internals ever move.
+        private static readonly HashSet<string> warnedOnce = new HashSet<string>();
+
+        private static void WarnOnce(string key, string message)
+        {
+            if (warnedOnce.Add(key))
+                Plugin.Log?.LogWarning(message);
+        }
+
         /// <summary>
         /// Get the total IR intensity of a unit by summing all non-flare IR sources.
         /// </summary>
@@ -587,7 +597,7 @@ namespace AIM9XMod.Patches
             var missile = t.Field("missile").GetValue<Missile>();
             if (missile == null)
             {
-                Plugin.Log.LogWarning("[LOAL] IRSeeker_Initialize_Postfix: Traverse failed to resolve 'missile' field — skipping LOAL registration.");
+                WarnOnce("init-missile-field", "[LOAL] IRSeeker.Initialize: cannot resolve 'missile' field — skipping LOAL registration.");
                 return;
             }
 
@@ -669,7 +679,7 @@ namespace AIM9XMod.Patches
             var missile = t.Field("missile").GetValue<Missile>();
             if (missile == null)
             {
-                Plugin.Log.LogWarning("[LOAL] IRSeeker_Seek_Postfix: Traverse failed to resolve 'missile' field — skipping LOAL scan.");
+                WarnOnce("seek-missile-field", "[LOAL] IRSeeker.Seek: cannot resolve 'missile' field — skipping LOAL scan.");
                 return;
             }
             if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
@@ -1008,7 +1018,7 @@ namespace AIM9XMod.Patches
             var missile = t.Field("missile").GetValue<Missile>();
             if (missile == null)
             {
-                Plugin.Log.LogWarning("[LOAL] IRSeeker_OnTargetFlare_Postfix: Traverse failed to resolve 'missile' field — skipping flare evasion tracking.");
+                WarnOnce("flare-missile-field", "[LOAL] IRSeeker_OnTargetFlare: cannot resolve 'missile' field — skipping flare evasion tracking.");
                 return;
             }
             if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
@@ -1084,7 +1094,7 @@ namespace AIM9XMod.Patches
             var missile = t.Field("missile").GetValue<Missile>();
             if (missile == null)
             {
-                Plugin.Log.LogWarning("[LOAL] IRSeeker_SlowChecks_Prefix: Traverse failed to resolve 'missile' field — allowing vanilla SlowChecks.");
+                WarnOnce("slowchecks-missile-field", "[LOAL] IRSeeker.SlowChecks: cannot resolve 'missile' field — allowing vanilla SlowChecks.");
                 return true;
             }
             if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))

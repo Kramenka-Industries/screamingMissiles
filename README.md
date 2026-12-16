@@ -20,7 +20,8 @@ Copy `bin/Release/net472/ScreamingMissiles.dll` and the `SeekerNoises` directory
 
 ## Unit Tests
 
-Run unit tests for extracted seeker math logic:
+Run the unit tests for the extracted pure logic (`Logic/`): seeker cue math, missile-family
+resolution, target-list ordering, the LOAL search state machine, and motor delta-v math.
 
 ```
 dotnet test AIM9XMod.Tests/AIM9XMod.Tests.csproj -c Release
@@ -41,6 +42,8 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 |---------|---------|---------|-------------|
 | Features | EnableHighOffBoresight | true | Enables widened IR launch geometry and high off-boresight behavior. |
 | Features | EnableEnhancedTurning | true | Enables higher-turn-performance IR missile handling. |
+| Features | EnableMotorTuning | true | Applies the per-missile Motor thrust / burn time / fuel mass settings to each spawned IR missile. |
+| Features | PreserveMotorDeltaV | true | Solves motor thrust so tuned motors still deliver vanilla delta-v (keeps prefab-based HUD range readouts valid). Set false to use the thrust values verbatim. |
 | Features | UsePeakIRThreshold | false | Uses the highest observed target IR for reacquisition blocking instead of the IR value at flare evasion time. |
 | Features | EnableViewSlaving | true | Steers player-fired no-lock missiles toward current view direction while scanning. |
 | Features | EnableSeekerGrowl | true | Enables pre-launch seeker cue overlay and growl feedback. |
@@ -48,14 +51,14 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 | IRM-S1 | FiringGateAngle | 70 | IRM-S1 maximum launch angle in degrees. |
 | IRM-S1 | MaxTurnRate | 6 | IRM-S1 PID turn-rate limit. |
 | IRM-S1 | Flare rejection factor | 1.75 | Flare rejection multiplier for IRM-S1 lock logic. |
-| IRM-S1 | Motor thrust | 2750 | IRM-S1 motor thrust in newtons. |
+| IRM-S1 | Motor thrust | 2750 | IRM-S1 motor thrust in newtons (derived from delta-v when PreserveMotorDeltaV is true). |
 | IRM-S1 | Motor burn time | 2.0 | IRM-S1 motor burn duration in seconds. |
 | IRM-S1 | Fuel mass | 4.0 | IRM-S1 fuel mass in kilograms. |
 | IRM-S2 | OffBoresightAngle | 70 | IRM-S2 seeker cone half-angle in degrees. |
 | IRM-S2 | FiringGateAngle | 100 | IRM-S2 maximum launch angle in degrees. |
 | IRM-S2 | MaxTurnRate | 9 | IRM-S2 PID turn-rate limit. |
 | IRM-S2 | Flare rejection factor | 2.0 | Flare rejection multiplier for IRM-S2 lock logic. |
-| IRM-S2 | Motor thrust | 18000 | IRM-S2 motor thrust in newtons. |
+| IRM-S2 | Motor thrust | 18000 | IRM-S2 motor thrust in newtons (derived from delta-v when PreserveMotorDeltaV is true). |
 | IRM-S2 | Motor burn time | 2.0 | IRM-S2 motor burn duration in seconds. |
 | IRM-S2 | Fuel mass | 25.0 | IRM-S2 fuel mass in kilograms. |
 | MMR-S3 | OffBoresightAngle | 90 | MMR-S3 seeker cone half-angle in degrees. |
@@ -63,7 +66,7 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 | MMR-S3 | MaxTurnRate | 12 | MMR-S3 PID turn-rate limit. |
 | MMR-S3 | EnableLOAL | true | Enables lock-on-after-launch and reacquisition behavior for MMR-S3 only. |
 | MMR-S3 | Flare rejection factor | 3.0 | Flare rejection multiplier for MMR-S3 lock logic. |
-| MMR-S3 | Motor thrust | 40000 | MMR-S3 motor thrust in newtons. |
+| MMR-S3 | Motor thrust | 40000 | MMR-S3 motor thrust in newtons (derived from delta-v when PreserveMotorDeltaV is true). |
 | MMR-S3 | Motor burn time | 2.2 | MMR-S3 motor burn duration in seconds. |
 | MMR-S3 | Fuel mass | 40.0 | MMR-S3 fuel mass in kilograms. |
 | Turning | TorqueMultiplier | 3 | Multiplier applied to IR missile torque. |
@@ -98,14 +101,31 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 - If no WAV clips load:
   - with `FallbackToSyntheticAudio = true`, generated tones are used
   - with `FallbackToSyntheticAudio = false`, seeker audio stays silent
+- The folder also ships `Aim9EnvSky.wav`, `Aim9EnvGnd.wav`, `Aim9PCaged.wav` and `Aim9PUnCaged.wav`
+  from the source sound pack. They are not referenced by any config key and are not loaded by
+  this mod (the environment overlay and the second seeker profile are unused).
 
 ## Behavior Notes
 
+- Missile family is resolved from the selected weapon's `WeaponInfo` (asset name + display name), so stock,
+  QoL and other modded variants (`P_AAM1`, `AAM3_single_stealth`, ...) all pick up the right family tuning.
+  Unrecognized names log one `[TypeMap]` warning and fall back to IRM-S1.
+- `CombatHUD.targetList` index 0 is the primary (diamond-marked) target; the target-slaved cue and the
+  launch-target diamonds follow that order, matching `WeaponManager.SalvoFire`.
+- During LOAL, MMR-S3 missiles prefer the target vanilla launched them at, then the primary HUD target, then
+  a round-robin share of the HUD list, and finally the pre-launch seeker cue.
+- LOAL is an explicit state machine (searching -> locked -> searching on lock loss) with a search window of
+  `LOAL.SearchTime` counted from launch/first search. Losing lock to terrain, target death or a resolving
+  flare re-arms the search instead of letting the missile drift ballistically.
+- Successful flare breaks create a relock threshold so the missile will not reacquire until the target's IR
+  output rises above that threshold.
+- All static mod state is cleared when a scene loads, so restarting a mission never carries over stale LOAL
+  targets, flare thresholds or HUD target assignments.
+- The AI's widened IR alignment gate is written to the shared `WeaponInfo` asset and restored when the scene
+  changes or the mod unloads.
 - Selected targets inside the aircraft forward cone get pinned pre-launch seeker feedback instead of center-screen scanning.
 - If a hard-locked target is outside the seeker cone, pre-launch feedback is suppressed and the shot remains LOAL-oriented.
 - Player-fired LOAL missiles can steer toward the current camera view while they search.
-- During LOAL, MMR-S3 missiles prefer their assigned target first, then fall back to the best in-cone IR source.
-- Successful flare breaks create a relock threshold so the missile will not reacquire until the target's IR output rises above that threshold.
 - The overlay can draw multiple target diamonds for launch-assignable HUD targets, and low-confidence or flare-contaminated cues wobble.
 
 ## Debugging
