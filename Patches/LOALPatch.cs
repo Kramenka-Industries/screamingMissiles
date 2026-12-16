@@ -53,8 +53,20 @@ namespace AIM9XMod.Patches
         private static readonly Dictionary<PersistentID, int> nextPreferredTargetIndexByOwner
             = new Dictionary<PersistentID, int>();
 
+        // Unit whose onAddIRSource event currently holds the seeker's flare callback.
+        // Vanilla IRSeeker.Initialize subscribes the callback and LoseLock unsubscribes it;
+        // because the mod can drop/switch lock targets itself we must keep this in sync,
+        // otherwise IRSeeker_OnTargetFlare fires with a null IRTarget (NRE inside AddIRSource)
+        // or a stale target keeps dazzling the seeker after LOAL re-acquisition.
+        private static readonly Dictionary<int, Unit> flareSubscribedUnit = new Dictionary<int, Unit>();
+
+        // Cached Action<IRSource> delegate bound to the seeker instance, keyed by missile instance ID.
+        private static readonly Dictionary<int, Action<IRSource>> flareHandlers = new Dictionary<int, Action<IRSource>>();
+
         private static readonly FieldInfo HudTargetListField = typeof(CombatHUD).GetField(
             "targetList", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo LoseLockMethod = AccessTools.Method(typeof(IRSeeker), "LoseLock");
 
         private static bool LoalDebug => Plugin.ShowLoalTargetDebug != null && Plugin.ShowLoalTargetDebug.Value;
 
@@ -89,6 +101,104 @@ namespace AIM9XMod.Patches
             peakObservedIR.Remove(id);
             flareEvadedUnits.Remove(id);
             preferredTargetByMissileId.Remove(id);
+            flareSubscribedUnit.Remove(id);
+            flareHandlers.Remove(id);
+        }
+
+        /// <summary>
+        /// Get (and cache) the Action&lt;IRSource&gt; delegate bound to the seeker that vanilla
+        /// subscribes to Unit.onAddIRSource. Delegates are compared by target+method, so a
+        /// freshly created delegate also removes a previously subscribed one.
+        /// </summary>
+        private static Action<IRSource> GetFlareHandler(IRSeeker seeker, Missile missile)
+        {
+            if (seeker == null || missile == null)
+                return null;
+
+            int id = missile.GetInstanceID();
+            Action<IRSource> handler;
+            if (flareHandlers.TryGetValue(id, out handler) && handler != null)
+                return handler;
+
+            var handlerMethod = AccessTools.Method(typeof(IRSeeker), "IRSeeker_OnTargetFlare");
+            if (handlerMethod == null)
+                return null;
+
+            try
+            {
+                handler = (Action<IRSource>)Delegate.CreateDelegate(
+                    typeof(Action<IRSource>), seeker, handlerMethod);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            if (handler != null)
+                flareHandlers[id] = handler;
+
+            return handler;
+        }
+
+        /// <summary>
+        /// Keep the seeker's flare callback subscription consistent with the target the mod
+        /// considers locked. Unsubscribes the previously tracked unit and subscribes the new one.
+        /// </summary>
+        private static void SetFlareSubscription(IRSeeker seeker, Missile missile, Unit newTarget)
+        {
+            if (seeker == null || missile == null)
+                return;
+
+            int id = missile.GetInstanceID();
+            Action<IRSource> handler = GetFlareHandler(seeker, missile);
+
+            Unit previous;
+            if (flareSubscribedUnit.TryGetValue(id, out previous) && previous != null)
+            {
+                if (handler != null)
+                {
+                    try { previous.onAddIRSource -= handler; }
+                    catch (Exception) { /* unit already torn down */ }
+                }
+            }
+
+            if (newTarget != null && handler != null)
+            {
+                try
+                {
+                    newTarget.onAddIRSource += handler;
+                    flareSubscribedUnit[id] = newTarget;
+                    return;
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            flareSubscribedUnit.Remove(id);
+        }
+
+        /// <summary>
+        /// Drop the lock the way vanilla IRSeeker.LoseLock does (unsubscribe + SetTarget(null))
+        /// and clear the seeker's lock fields, so nothing later dereferences a stale IRTarget.
+        /// </summary>
+        private static void ForceReleaseLock(IRSeeker seeker, Missile missile, Traverse t)
+        {
+            try
+            {
+                LoseLockMethod?.Invoke(seeker, null);
+            }
+            catch (Exception)
+            {
+                if (missile != null && !missile.disabled)
+                    missile.SetTarget(null);
+            }
+
+            SetFlareSubscription(seeker, missile, null);
+
+            t.Field("IRTarget").SetValue(null);
+            t.Field("targetUnit").SetValue(null);
+            t.Field("achievedLock").SetValue(false);
         }
 
         private static bool TryGetHudTargetListForOwner(Missile missile, out List<Unit> targetList)
@@ -459,14 +569,22 @@ namespace AIM9XMod.Patches
 
                 if (angle > offBoresightAngle)
                 {
-                    // Target is outside seeker cone — force LOAL mode
-                    t.Field("IRTarget").SetValue(null);
-                    t.Field("targetUnit").SetValue(null);
-                    t.Field("achievedLock").SetValue(false);
+                    // Target is outside seeker cone — force LOAL mode.
+                    // Vanilla already subscribed targetUnit.onAddIRSource and set the
+                    // missile's targetID, so release both properly instead of only nulling
+                    // the fields (a flare from that unit would otherwise invoke
+                    // IRSeeker_OnTargetFlare with IRTarget == null -> NRE).
+                    ForceReleaseLock(__instance, missile, t);
 
                     Plugin.Log.LogDebug(
                         $"[LOAL] Rear-hemisphere launch: target at {angle:F0}° off-bore, " +
                         $"exceeds {offBoresightAngle}° seeker cone. Entering LOAL.");
+                }
+                else
+                {
+                    // Vanilla subscribed this unit in Initialize; track it so a later
+                    // LOAL re-acquisition can unsubscribe cleanly.
+                    SetFlareSubscription(__instance, missile, targetUnit);
                 }
             }
         }
@@ -715,18 +833,10 @@ namespace AIM9XMod.Patches
                 t.Field("dazzleAmount").SetValue(0f);
                 t.Field("achievedLock").SetValue(false);
 
-                // Subscribe to flare events on the new target
-                try
-                {
-                    var flareHandler = AccessTools.Method(typeof(IRSeeker), "IRSeeker_OnTargetFlare");
-                    if (flareHandler != null)
-                    {
-                        var del = (Action<IRSource>)Delegate.CreateDelegate(
-                            typeof(Action<IRSource>), __instance, flareHandler);
-                        bestTarget.onAddIRSource += del;
-                    }
-                }
-                catch (Exception) { /* Non-critical */ }
+                // Move the flare callback subscription from any previous target to the new one.
+                // Leaving the old subscription in place would let the previous aircraft's
+                // flares keep dazzling the seeker after re-acquisition.
+                SetFlareSubscription(__instance, missile, bestTarget);
 
                 missile.SetTarget(bestTarget);
 
@@ -759,24 +869,31 @@ namespace AIM9XMod.Patches
         /// </summary>
         [HarmonyPatch(typeof(IRSeeker), "IRSeeker_OnTargetFlare")]
         [HarmonyPrefix]
-        public static void IRSeeker_OnTargetFlare_Prefix(
+        public static bool IRSeeker_OnTargetFlare_Prefix(
             IRSeeker __instance,
             out FlareEvasionSnapshot __state)
         {
             __state = default;
 
+            // Vanilla IRSeeker_OnTargetFlare dereferences IRTarget unconditionally
+            // (IRTarget.transform.position). Any stale subscription on a unit whose flare
+            // arrives while the seeker has no lock would throw out of Unit.AddIRSource and
+            // abort the flare launch itself, so guard it here for every IR missile.
             var t = Traverse.Create(__instance);
+            var irTarget = t.Field("IRTarget").GetValue<IRSource>();
+            if (irTarget == null || irTarget.transform == null)
+                return false;
+
             var missile = t.Field("missile").GetValue<Missile>();
             if (missile == null)
-                return;
+                return true;
 
             if (!Plugin.IsLoalEnabledForMissile(missile.name))
-                return;
+                return true;
 
             var targetUnit = t.Field("targetUnit").GetValue<Unit>();
-            var irTarget = t.Field("IRTarget").GetValue<IRSource>();
 
-            if (targetUnit != null && irTarget != null && !irTarget.flare)
+            if (targetUnit != null && !irTarget.flare)
             {
                 __state = new FlareEvasionSnapshot
                 {
@@ -785,6 +902,8 @@ namespace AIM9XMod.Patches
                     originalIRTarget = irTarget
                 };
             }
+
+            return true;
         }
 
         /// <summary>
