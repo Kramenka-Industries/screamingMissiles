@@ -91,8 +91,9 @@ namespace AIM9XMod
             EnableLOAL = Config.Bind("MMR-S3", "EnableLOAL", true,
                 "Enable Lock-On After Launch for MMR-S3 missiles only.");
             UsePeakIRThreshold = Config.Bind("Features", "UsePeakIRThreshold", false,
-                "When true, flare evasion threshold uses the highest IR the missile ever observed while tracking. " +
-                "When false (default), uses the aircraft's IR output at the moment of flare evasion.");
+                "When true, the flare-evasion relock threshold uses the highest dazzle signal the missile ever " +
+                "observed while tracking (IR intensity scaled by aspect, range curve and sun/cloud background). " +
+                "When false (default), uses the signal the target presented at the moment of flare evasion.");
             EnableViewSlaving = Config.Bind("Features", "EnableViewSlaving", true,
                 "When true, IR missiles without a lock steer toward the player's view direction (center of view marker) " +
                 "while scanning for targets. Only affects player-launched missiles.");

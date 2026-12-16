@@ -84,5 +84,34 @@ namespace AIM9XMod.Services
 
             return false;
         }
+
+        /// <summary>
+        /// Deterministic pick of the unit's brightest non-flare IR source. Unit.GetIRSource()
+        /// returns a random entry (flares included), which is useless for scoring a candidate.
+        /// </summary>
+        public static IRSource GetStrongestNonFlareSource(Unit unit)
+        {
+            List<IRSource> sources = GetSources(unit);
+            if (sources == null)
+                return null;
+
+            IRSource best = null;
+            float bestIntensity = 0f;
+
+            for (int i = 0; i < sources.Count; i++)
+            {
+                IRSource source = sources[i];
+                if (source == null || source.flare || source.transform == null)
+                    continue;
+
+                if (source.intensity > bestIntensity)
+                {
+                    bestIntensity = source.intensity;
+                    best = source;
+                }
+            }
+
+            return best;
+        }
     }
 }

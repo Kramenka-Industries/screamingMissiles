@@ -26,6 +26,7 @@
     <Compile Include="..\Logic\TargetListOrdering.cs" Link="Logic\TargetListOrdering.cs" />
     <Compile Include="..\Logic\LoalSearchState.cs" Link="Logic\LoalSearchState.cs" />
     <Compile Include="..\Logic\MotorMath.cs" Link="Logic\MotorMath.cs" />
+    <Compile Include="..\Logic\RelockGate.cs" Link="Logic\RelockGate.cs" />
   </ItemGroup>
 
 </Project>

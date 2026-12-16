@@ -32,17 +32,18 @@ namespace AIM9XMod.Patches
         private static readonly Dictionary<int, LoalSearchState> loalStates
             = new Dictionary<int, LoalSearchState>();
 
-        // Peak observed IR intensity per unit, tracked while the seeker has active lock.
-        // Only used when UsePeakIRThreshold is enabled.
-        // Key: missile instance ID -> Dictionary of (unit PersistentID -> peak IR intensity)
-        private static readonly Dictionary<int, Dictionary<PersistentID, float>> peakObservedIR
+        // Peak *signal* (vanilla dazzle value, see RelockGate) observed per unit while the
+        // seeker had active lock. Only used when UsePeakIRThreshold is enabled.
+        // Key: missile instance ID -> Dictionary of (unit PersistentID -> peak signal)
+        private static readonly Dictionary<int, Dictionary<PersistentID, float>> peakObservedSignal
             = new Dictionary<int, Dictionary<PersistentID, float>>();
 
-        // Units that successfully evaded each missile via flares.
-        // Stores either the aircraft's IR at moment of evasion, or the peak observed IR,
-        // depending on the UsePeakIRThreshold config setting.
-        // Key: missile instance ID -> Dictionary of (evaded unit PersistentID -> IR threshold)
-        private static readonly Dictionary<int, Dictionary<PersistentID, float>> flareEvadedUnits
+        // Units that successfully evaded each missile via flares, mapped to the signal the
+        // missile must see again before it may relock. The signal is the vanilla dazzle-check
+        // value (IR intensity scaled by aspect, range curve and background) sampled at the
+        // moment of evasion, or the peak observed signal when UsePeakIRThreshold is enabled.
+        // Key: missile instance ID -> Dictionary of (evaded unit PersistentID -> signal threshold)
+        private static readonly Dictionary<int, Dictionary<PersistentID, float>> flareEvadedSignals
             = new Dictionary<int, Dictionary<PersistentID, float>>();
 
         // Preferred LOAL target assignment per missile, seeded from CombatHUD.targetList
@@ -98,8 +99,8 @@ namespace AIM9XMod.Patches
         private static void CleanupMissile(int id)
         {
             loalStates.Remove(id);
-            peakObservedIR.Remove(id);
-            flareEvadedUnits.Remove(id);
+            peakObservedSignal.Remove(id);
+            flareEvadedSignals.Remove(id);
             preferredTargetByMissileId.Remove(id);
             flareSubscribedUnit.Remove(id);
             flareHandlers.Remove(id);
@@ -117,8 +118,8 @@ namespace AIM9XMod.Patches
         public static void ResetAllState()
         {
             loalStates.Clear();
-            peakObservedIR.Clear();
-            flareEvadedUnits.Clear();
+            peakObservedSignal.Clear();
+            flareEvadedSignals.Clear();
             preferredTargetByMissileId.Clear();
             flareSubscribedUnit.Clear();
             flareHandlers.Clear();
@@ -608,8 +609,8 @@ namespace AIM9XMod.Patches
             var state = new LoalSearchState();
             state.Begin(Time.timeSinceLevelLoad);
             loalStates[id] = state;
-            peakObservedIR[id] = new Dictionary<PersistentID, float>();
-            flareEvadedUnits[id] = new Dictionary<PersistentID, float>();
+            peakObservedSignal[id] = new Dictionary<PersistentID, float>();
+            flareEvadedSignals[id] = new Dictionary<PersistentID, float>();
 
             // Target preference: the target vanilla actually launched at first (this is the
             // per-missile target in a salvo), then the primary HUD target, then a round-robin
@@ -702,13 +703,14 @@ namespace AIM9XMod.Patches
                 if (Plugin.UsePeakIRThreshold.Value)
                 {
                     Dictionary<PersistentID, float> peaks;
-                    if (peakObservedIR.TryGetValue(id, out peaks))
+                    if (peakObservedSignal.TryGetValue(id, out peaks))
                     {
-                        float currentIR = GetTotalIRIntensity(targetUnit);
+                        // Track the same geometry-aware quantity the relock gate compares.
+                        float currentSignal = IrSignalProbe.ComputeSignal(__instance, missile, irTarget, irTarget.intensity);
                         PersistentID uid = targetUnit.persistentID;
                         float existing;
-                        if (!peaks.TryGetValue(uid, out existing) || currentIR > existing)
-                            peaks[uid] = currentIR;
+                        if (!peaks.TryGetValue(uid, out existing) || currentSignal > existing)
+                            peaks[uid] = currentSignal;
                     }
                 }
                 return;
@@ -779,7 +781,7 @@ namespace AIM9XMod.Patches
 
             // Get the flare evasion blacklist for this missile
             Dictionary<PersistentID, float> evadedLookup = null;
-            flareEvadedUnits.TryGetValue(id, out evadedLookup);
+            flareEvadedSignals.TryGetValue(id, out evadedLookup);
 
             Unit bestTarget = null;
             IRSource bestSource = null;
@@ -806,42 +808,40 @@ namespace AIM9XMod.Patches
                     if (preferredAngle <= searchAngle && !Physics.Linecast(missilePos, preferred.transform.position, 64))
                     {
                         float preferredHeat = GetTotalIRIntensity(preferred);
-                        if (preferredHeat > 0f)
+                        IRSource preferredSource = IrSourceAccess.GetStrongestNonFlareSource(preferred);
+                        float preferredSignal = preferredSource != null
+                            ? IrSignalProbe.ComputeSignal(__instance, missile, preferredSource, preferredSource.intensity)
+                            : 0f;
+
+                        if (preferredHeat > 0f && preferredSignal > 0f)
                         {
                             bool relockBlocked = false;
-                            if (evadedLookup != null)
+                            float evasionSignal = 0f;
+                            if (evadedLookup != null
+                                && evadedLookup.TryGetValue(preferred.persistentID, out evasionSignal)
+                                && !RelockGate.IsRelockAllowed(preferredSignal, evasionSignal))
                             {
-                                float evasionIR;
-                                if (evadedLookup.TryGetValue(preferred.persistentID, out evasionIR) && preferredHeat <= evasionIR)
-                                    relockBlocked = true;
+                                relockBlocked = true;
                             }
 
                             if (!relockBlocked)
                             {
-                                IRSource preferredSource = preferred.GetIRSource();
-                                if (preferredSource != null && !preferredSource.flare)
-                                {
-                                    bestTarget = preferred;
-                                    bestSource = preferredSource;
-                                    bestScore = -1000f;
-                                    bestAngle = preferredAngle;
-                                    bestDistance = preferredDist;
-                                    bestHeat = preferredHeat;
-                                    LogLoal($"Scan: preferred target {preferred.unitName} accepted (angle {preferredAngle:F1}°, dist {preferredDist:F0}m, heat {preferredHeat:F2}) — score -1000");
-                                }
-                                else
-                                {
-                                    LogLoal($"Scan: preferred target {preferred.unitName} REJECTED — IRSource null or is-flare (source={(preferredSource == null ? "null" : "flare")})");
-                                }
+                                bestTarget = preferred;
+                                bestSource = preferredSource;
+                                bestScore = -1000f;
+                                bestAngle = preferredAngle;
+                                bestDistance = preferredDist;
+                                bestHeat = preferredHeat;
+                                LogLoal($"Scan: preferred target {preferred.unitName} accepted (angle {preferredAngle:F1}°, dist {preferredDist:F0}m, heat {preferredHeat:F2}, signal {preferredSignal:F3}) — score -1000");
                             }
                             else
                             {
-                                LogLoal($"Scan: preferred target {preferred.unitName} REJECTED — relock blocked by flare evasion (heat {preferredHeat:F2} <= evasion threshold)");
+                                LogLoal($"Scan: preferred target {preferred.unitName} REJECTED — relock blocked by flare evasion (signal {preferredSignal:F3} <= threshold {evasionSignal:F3})");
                             }
                         }
                         else
                         {
-                            LogLoal($"Scan: preferred target {preferred.unitName} REJECTED — zero IR heat");
+                            LogLoal($"Scan: preferred target {preferred.unitName} REJECTED — zero IR heat or no usable IR source (heat {preferredHeat:F2}, signal {preferredSignal:F3})");
                         }
                     }
                     else
@@ -883,17 +883,26 @@ namespace AIM9XMod.Patches
                 float angle = Vector3.Angle(missileForward, toTarget);
                 if (angle > searchAngle) continue;
 
-                // --- Flare evasion memory check ---
-                // Only allow relock if the aircraft's current IR output exceeds
-                // what it was putting out when it successfully flared.
+                // --- Flare evasion memory check (vanilla dazzle geometry) ---
+                // Relock only when the unit presents more signal than it did when the flare
+                // duped the seeker: intensity scaled by aspect, the seeker's range curve and
+                // sun/cloud background, i.e. the same value vanilla compares dazzle against.
                 float currentIR = GetTotalIRIntensity(unit);
+                if (currentIR <= 0f)
+                    continue;
+
+                IRSource source = IrSourceAccess.GetStrongestNonFlareSource(unit);
+                if (source == null)
+                    continue;
+
                 if (evadedLookup != null)
                 {
-                    float evasionIR;
-                    if (evadedLookup.TryGetValue(unit.persistentID, out evasionIR))
+                    float evasionSignal;
+                    if (evadedLookup.TryGetValue(unit.persistentID, out evasionSignal))
                     {
-                        if (currentIR <= evasionIR)
-                            continue; // Aircraft hasn't increased throttle — skip
+                        float currentSignal = IrSignalProbe.ComputeSignal(__instance, missile, source, source.intensity);
+                        if (!RelockGate.IsRelockAllowed(currentSignal, evasionSignal))
+                            continue; // Aircraft has not out-shone the flare memory yet
                     }
                 }
 
@@ -905,16 +914,12 @@ namespace AIM9XMod.Patches
                 float score = angle + dist * 0.001f;
                 if (score < bestScore)
                 {
-                    IRSource source = unit.GetIRSource();
-                    if (source != null && !source.flare)
-                    {
-                        bestTarget = unit;
-                        bestSource = source;
-                        bestScore = score;
-                        bestAngle = angle;
-                        bestDistance = dist;
-                        bestHeat = currentIR;
-                    }
+                    bestTarget = unit;
+                    bestSource = source;
+                    bestScore = score;
+                    bestAngle = angle;
+                    bestDistance = dist;
+                    bestHeat = currentIR;
                 }
             }
 
@@ -938,7 +943,7 @@ namespace AIM9XMod.Patches
 
                 // Seeker is locked: scanning goes idle but the state stays armed so a later
                 // lock loss (terrain mask, target death, flare resolving) can re-arm search.
-                // peakObservedIR and flareEvadedUnits are kept for continued tracking.
+                // peakObservedSignal and flareEvadedSignals are kept for continued tracking.
                 loalState.OnLockAcquired();
 
                 Plugin.Log.LogDebug(
@@ -1031,29 +1036,39 @@ namespace AIM9XMod.Patches
             {
                 int missileId = missile.GetInstanceID();
 
-                float thresholdIR = 0f;
+                float thresholdSignal = 0f;
 
                 if (Plugin.UsePeakIRThreshold.Value)
                 {
-                    // Use the highest IR the missile ever observed while tracking this unit
+                    // Use the highest signal the missile ever saw while tracking this unit
                     Dictionary<PersistentID, float> peaks;
-                    if (peakObservedIR.TryGetValue(missileId, out peaks))
-                        peaks.TryGetValue(__state.unitId, out thresholdIR);
+                    if (peakObservedSignal.TryGetValue(missileId, out peaks))
+                        peaks.TryGetValue(__state.unitId, out thresholdSignal);
                 }
 
-                // Fall back to (or use) the aircraft's current IR at moment of evasion
-                if (thresholdIR <= 0f)
+                // Otherwise use the signal the target presented at the moment of evasion:
+                // the tracked IR source's intensity run through the same vanilla geometry
+                // (aspect, range curve, sun/cloud background) the dazzle check just used.
+                if (thresholdSignal <= 0f && __state.originalIRTarget != null)
+                {
+                    thresholdSignal = IrSignalProbe.ComputeSignal(
+                        __instance, missile, __state.originalIRTarget, __state.originalIRTarget.intensity);
+                }
+
+                // Last resort if the source transform was already gone: fall back to the
+                // unit's raw intensity sum so the evasion is still remembered.
+                if (thresholdSignal <= 0f)
                 {
                     Unit evadedUnit;
                     if (UnitRegistry.TryGetUnit(new PersistentID?(__state.unitId), out evadedUnit))
-                        thresholdIR = GetTotalIRIntensity(evadedUnit);
+                        thresholdSignal = GetTotalIRIntensity(evadedUnit);
                 }
 
                 // Store as the relock threshold
-                if (!flareEvadedUnits.ContainsKey(missileId))
-                    flareEvadedUnits[missileId] = new Dictionary<PersistentID, float>();
+                if (!flareEvadedSignals.ContainsKey(missileId))
+                    flareEvadedSignals[missileId] = new Dictionary<PersistentID, float>();
 
-                flareEvadedUnits[missileId][__state.unitId] = thresholdIR;
+                flareEvadedSignals[missileId][__state.unitId] = thresholdSignal;
 
                 // Re-enter LOAL search mode: refresh the search budget so the missile gets
                 // a fresh window to re-acquire after the flare resolves.
@@ -1069,8 +1084,8 @@ namespace AIM9XMod.Patches
 
                 string mode = Plugin.UsePeakIRThreshold.Value ? "peak observed" : "at evasion";
                 Plugin.Log.LogDebug(
-                    $"[LOAL] Flare evasion: unit {__state.unitId}, IR threshold ({mode}): {thresholdIR:F2}. " +
-                    $"Relock requires aircraft IR > {thresholdIR:F2} while in seeker cone.");
+                    $"[LOAL] Flare evasion: unit {__state.unitId}, signal threshold ({mode}): {thresholdSignal:F3}. " +
+                    $"Relock requires a higher dazzle signal (intensity x aspect / (range curve + background)) while in seeker cone.");
             }
         }
 

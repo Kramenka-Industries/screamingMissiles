@@ -44,7 +44,7 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 | Features | EnableEnhancedTurning | true | Enables higher-turn-performance IR missile handling. |
 | Features | EnableMotorTuning | true | Applies the per-missile Motor thrust / burn time / fuel mass settings to each spawned IR missile. |
 | Features | PreserveMotorDeltaV | true | Solves motor thrust so tuned motors still deliver vanilla delta-v (keeps prefab-based HUD range readouts valid). Set false to use the thrust values verbatim. |
-| Features | UsePeakIRThreshold | false | Uses the highest observed target IR for reacquisition blocking instead of the IR value at flare evasion time. |
+| Features | UsePeakIRThreshold | false | Relock threshold uses the highest observed dazzle signal (IR intensity x aspect / (range curve + background)) instead of the signal at the moment of flare evasion. |
 | Features | EnableViewSlaving | true | Steers player-fired no-lock missiles toward current view direction while scanning. |
 | Features | EnableSeekerGrowl | true | Enables pre-launch seeker cue overlay and growl feedback. |
 | IRM-S1 | OffBoresightAngle | 50 | IRM-S1 seeker cone half-angle in degrees. |
@@ -117,8 +117,10 @@ After first run, edit `BepInEx/config/com.modder.aim9xmod.cfg` or use an in-game
 - LOAL is an explicit state machine (searching -> locked -> searching on lock loss) with a search window of
   `LOAL.SearchTime` counted from launch/first search. Losing lock to terrain, target death or a resolving
   flare re-arms the search instead of letting the missile drift ballistically.
-- Successful flare breaks create a relock threshold so the missile will not reacquire until the target's IR
-  output rises above that threshold.
+- Successful flare breaks record a relock threshold from the vanilla dazzle quantity
+  (`intensity * (1 + aspect) / (rangeFactor(d/maxRange) + background * 2)`), so the target must present a
+  *brighter signal* than it did when the flare duped the seeker — hotter throttle, better aspect or shorter
+  range all count, and pulling away/dimming keeps the seeker blind.
 - All static mod state is cleared when a scene loads, so restarting a mission never carries over stale LOAL
   targets, flare thresholds or HUD target assignments.
 - The AI's widened IR alignment gate is written to the shared `WeaponInfo` asset and restored when the scene
