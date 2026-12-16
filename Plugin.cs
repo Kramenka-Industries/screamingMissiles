@@ -64,6 +64,8 @@ namespace AIM9XMod
         public static ConfigEntry<float> Fuel_IR1;
         public static ConfigEntry<float> Fuel_S2;
         public static ConfigEntry<float> Fuel_MMR;
+        public static ConfigEntry<bool> EnableMotorTuning;
+        public static ConfigEntry<bool> PreserveMotorDeltaV;
 
         private SeekerCueService _seekerCueService;
 
@@ -77,6 +79,12 @@ namespace AIM9XMod
                 "Enable 90° off-boresight launch capability for IR missiles");
             EnableEnhancedTurning = Config.Bind("Features", "EnableEnhancedTurning", true,
                 "Enable AIM-9X-class turning performance for IR missiles");
+            EnableMotorTuning = Config.Bind("Features", "EnableMotorTuning", true,
+                "Retune IR missile motors from the per-missile Motor thrust / burn time / fuel mass settings. " +
+                "Applied per spawned missile; the prefab keeps vanilla values so HUD range readouts stay meaningful.");
+            PreserveMotorDeltaV = Config.Bind("Features", "PreserveMotorDeltaV", true,
+                "When true (default), motor thrust is solved so the tuned motor still delivers vanilla delta-v for the " +
+                "configured fuel mass and burn time. Set to false to use the thrust values verbatim.");
             EnableLOAL = Config.Bind("MMR-S3", "EnableLOAL", true,
                 "Enable Lock-On After Launch for MMR-S3 missiles only.");
             UsePeakIRThreshold = Config.Bind("Features", "UsePeakIRThreshold", false,
