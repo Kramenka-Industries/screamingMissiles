@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using HarmonyLib;
 using UnityEngine;
 using AIM9XMod.Services;
+using AIM9XMod.Logic;
 using System.Reflection;
 
 namespace AIM9XMod.Patches
@@ -285,7 +286,7 @@ namespace AIM9XMod.Patches
             return true;
         }
 
-        private static bool TryAssignPreferredTarget(Missile missile, Unit candidateTarget, string sourceLabel)
+        private static bool TryAssignPreferredTarget(Missile missile, Unit candidateTarget, string sourceLabel, float minAllowedAngle = 0f)
         {
             if (!IsValidEnemyTargetForMissile(missile, candidateTarget))
             {
@@ -296,6 +297,8 @@ namespace AIM9XMod.Patches
             Vector3 ownerForward = missile.owner.transform.forward;
             Vector3 ownerPosition = missile.owner.transform.position;
             float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(missile));
+            if (minAllowedAngle > 0f)
+                offBoresightAngle = Mathf.Max(offBoresightAngle, minAllowedAngle);
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
 
             Vector3 toTarget = candidateTarget.transform.position - ownerPosition;
@@ -310,6 +313,24 @@ namespace AIM9XMod.Patches
             Plugin.Log.LogDebug($"[LOAL] Assigned preferred target {candidateTarget.unitName} for missile {missile.GetInstanceID()} via {sourceLabel}.");
             LogLoal($"TryAssignPreferredTarget [{sourceLabel}]: assigned {candidateTarget.unitName} (angle {angle:F1}°)");
             return true;
+        }
+
+        /// <summary>
+        /// Prefer the target vanilla passed to IRSeeker.Initialize (Spawner.SpawnMissile ->
+        /// missile.SetTarget(target)). For salvo launches this is the exact target the weapon
+        /// was launched at, so a ripple shot distributes correctly without any list guessing.
+        /// Accepts targets up to the firing gate because rear-hemisphere LOAL launches are
+        /// deliberately made against a locked target beyond the seeker cone.
+        /// </summary>
+        private static bool AssignPreferredTargetFromVanillaTarget(Missile missile, Unit vanillaTarget)
+        {
+            if (missile == null || vanillaTarget == null)
+                return false;
+
+            string weaponKey = Plugin.WeaponKey(missile);
+            float firingGate = Plugin.GetFiringGateAngle(weaponKey);
+            LogLoal($"AssignPreferredTargetFromVanillaTarget: trying {vanillaTarget.unitName}");
+            return TryAssignPreferredTarget(missile, vanillaTarget, "IRSeeker.Initialize(target)", firingGate);
         }
 
         private static bool AssignPreferredTargetFromHudList(Missile missile)
@@ -329,7 +350,8 @@ namespace AIM9XMod.Patches
             Vector3 ownerForward = missile.owner.transform.forward;
             Vector3 ownerPosition = missile.owner.transform.position;
 
-            for (int i = hudTargets.Count - 1; i >= 0; i--)
+            // Index 0 is the primary target; walk the list in priority order.
+            for (int i = 0; i < hudTargets.Count; i++)
             {
                 var candidate = hudTargets[i];
                 if (!IsValidEnemyTargetForMissile(missile, candidate))
@@ -350,10 +372,10 @@ namespace AIM9XMod.Patches
             if (!nextPreferredTargetIndexByOwner.TryGetValue(ownerId, out nextIndex))
                 nextIndex = 0;
 
-            int selectedIndex = Mathf.Abs(nextIndex) % validTargets.Count;
+            int selectedIndex = TargetListOrdering.NextRoundRobinIndex(nextIndex, validTargets.Count);
             Unit selectedTarget = validTargets[selectedIndex];
 
-            nextPreferredTargetIndexByOwner[ownerId] = selectedIndex + 1;
+            nextPreferredTargetIndexByOwner[ownerId] = TargetListOrdering.AdvanceRoundRobinCursor(nextIndex, validTargets.Count);
 
             bool assigned = TryAssignPreferredTarget(missile, selectedTarget, "HUD.targetList");
             if (assigned)
@@ -365,7 +387,7 @@ namespace AIM9XMod.Patches
             return false;
         }
 
-        private static bool AssignPreferredTargetFromHudSelectedTarget(Missile missile)
+        private static bool AssignPreferredTargetFromHudPrimary(Missile missile)
         {
             if (missile == null || missile.owner == null)
                 return false;
@@ -373,21 +395,20 @@ namespace AIM9XMod.Patches
             List<Unit> hudTargets;
             if (!TryGetHudTargetListForOwner(missile, out hudTargets))
             {
-                LogLoal("AssignPreferredTargetFromHudSelectedTarget: no HUD target list available");
+                LogLoal("AssignPreferredTargetFromHudPrimary: no HUD target list available");
                 return false;
             }
 
-            // CombatHUD.targetList behaves as a LIFO stack, where the last valid
-            // entry is the currently diamond-marked target in the UI.
-            LogLoal($"AssignPreferredTargetFromHudSelectedTarget: trying {hudTargets.Count} HUD targets (LIFO order)");
-            for (int i = hudTargets.Count - 1; i >= 0; i--)
+            // CombatHUD.targetList[0] is the primary / diamond-marked target.
+            LogLoal($"AssignPreferredTargetFromHudPrimary: trying {hudTargets.Count} HUD targets (index 0 = primary)");
+            for (int i = 0; i < hudTargets.Count; i++)
             {
                 Unit candidate = hudTargets[i];
-                if (TryAssignPreferredTarget(missile, candidate, "HUD.targetList(selected)"))
+                if (TryAssignPreferredTarget(missile, candidate, "HUD.targetList(primary)"))
                     return true;
             }
 
-            LogLoal("AssignPreferredTargetFromHudSelectedTarget: no valid candidate found in HUD target list");
+            LogLoal("AssignPreferredTargetFromHudPrimary: no valid candidate found in HUD target list");
             return false;
         }
 
@@ -538,7 +559,12 @@ namespace AIM9XMod.Patches
             peakObservedIR[id] = new Dictionary<PersistentID, float>();
             flareEvadedUnits[id] = new Dictionary<PersistentID, float>();
 
-            if (!AssignPreferredTargetFromHudSelectedTarget(missile)
+            // Target preference: the target vanilla actually launched at first (this is the
+            // per-missile target in a salvo), then the primary HUD target, then a round-robin
+            // share of the HUD list, and finally the pre-launch seeker cue.
+            var vanillaTarget = t.Field("targetUnit").GetValue<Unit>();
+            if (!AssignPreferredTargetFromVanillaTarget(missile, vanillaTarget)
+                && !AssignPreferredTargetFromHudPrimary(missile)
                 && !AssignPreferredTargetFromHudList(missile))
             {
                 AssignPreferredTargetFromPrelaunchCue(missile);
@@ -557,7 +583,7 @@ namespace AIM9XMod.Patches
             // This handles rear-hemisphere shots: the missile fires forward,
             // enters LOAL, view-slaves toward the target, and locks on once
             // the target enters the seeker's 90° cone.
-            var targetUnit = t.Field("targetUnit").GetValue<Unit>();
+            var targetUnit = vanillaTarget;
             var irTarget = t.Field("IRTarget").GetValue<IRSource>();
             if (targetUnit != null && irTarget != null && !irTarget.flare)
             {

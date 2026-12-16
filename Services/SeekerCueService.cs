@@ -493,8 +493,9 @@ namespace AIM9XMod.Services
             var selected = new List<Unit>(Mathf.Min(maxAssignable, hudTargets.Count));
             var seen = new HashSet<PersistentID>();
 
-            // Target list behaves as LIFO; iterate from end for launch assignment order.
-            for (int i = hudTargets.Count - 1; i >= 0 && selected.Count < maxAssignable; i--)
+            // Index 0 is the primary (diamond-marked) target, and SalvoFire launches targets
+            // in list order 0..n-1 — walk forward so diamonds map to launch order.
+            for (int i = 0; i < hudTargets.Count && selected.Count < maxAssignable; i++)
             {
                 Unit candidate = hudTargets[i];
                 if (!IsValidTarget(candidate, ownAircraft, ownHq))
@@ -1130,12 +1131,13 @@ namespace AIM9XMod.Services
                 return false;
 
             // Primary source from NO_Tactitools: CombatHUD.targetList.
-            // Target list behaves as a LIFO stack in UI flow, so prefer last valid target.
+            // Index 0 is the primary / diamond-marked target (AddTargetList inserts at 0,
+            // ShowTargetInfo and WeaponManager.Fire read [0]), so scan from the front.
             List<Unit> hudTargets;
             if (TryGetHudTargetList(out hudTargets) && hudTargets.Count > 0)
             {
                 FactionHQ ownHqFromHud = ownAircraft.NetworkHQ;
-                for (int i = hudTargets.Count - 1; i >= 0; i--)
+                for (int i = 0; i < hudTargets.Count; i++)
                 {
                     Unit candidate = hudTargets[i];
                     if (!IsValidTarget(candidate, ownAircraft, ownHqFromHud))
