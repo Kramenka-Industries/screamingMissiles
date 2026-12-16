@@ -28,9 +28,9 @@ namespace AIM9XMod.Patches
     [HarmonyPatch]
     public static class LOALPatch
     {
-        // Track which missiles are in LOAL search mode and their search start time
-        private static readonly Dictionary<int, float> loalSearchStart = new Dictionary<int, float>();
-        private static readonly Dictionary<int, float> lastScanTime = new Dictionary<int, float>();
+        // Explicit per-missile LOAL state machine (Inactive / Searching / Locked).
+        private static readonly Dictionary<int, LoalSearchState> loalStates
+            = new Dictionary<int, LoalSearchState>();
 
         // Peak observed IR intensity per unit, tracked while the seeker has active lock.
         // Only used when UsePeakIRThreshold is enabled.
@@ -97,8 +97,7 @@ namespace AIM9XMod.Patches
 
         private static void CleanupMissile(int id)
         {
-            loalSearchStart.Remove(id);
-            lastScanTime.Remove(id);
+            loalStates.Remove(id);
             peakObservedIR.Remove(id);
             flareEvadedUnits.Remove(id);
             preferredTargetByMissileId.Remove(id);
@@ -117,8 +116,7 @@ namespace AIM9XMod.Patches
         /// </summary>
         public static void ResetAllState()
         {
-            loalSearchStart.Clear();
-            lastScanTime.Clear();
+            loalStates.Clear();
             peakObservedIR.Clear();
             flareEvadedUnits.Clear();
             preferredTargetByMissileId.Clear();
@@ -607,8 +605,9 @@ namespace AIM9XMod.Patches
                 return;
 
             int id = missile.GetInstanceID();
-            loalSearchStart[id] = Time.timeSinceLevelLoad;
-            lastScanTime[id] = 0f;
+            var state = new LoalSearchState();
+            state.Begin(Time.timeSinceLevelLoad);
+            loalStates[id] = state;
             peakObservedIR[id] = new Dictionary<PersistentID, float>();
             flareEvadedUnits[id] = new Dictionary<PersistentID, float>();
 
@@ -691,9 +690,15 @@ namespace AIM9XMod.Patches
             var irTarget = t.Field("IRTarget").GetValue<IRSource>();
             var targetUnit = t.Field("targetUnit").GetValue<Unit>();
 
+            LoalSearchState loalState;
+            loalStates.TryGetValue(id, out loalState);
+
             // If we have active lock, update peak IR tracking if enabled, then return.
             if (irTarget != null && irTarget.transform != null && targetUnit != null)
             {
+                if (loalState != null)
+                    loalState.OnLockAcquired();
+
                 if (Plugin.UsePeakIRThreshold.Value)
                 {
                     Dictionary<PersistentID, float> peaks;
@@ -710,13 +715,26 @@ namespace AIM9XMod.Patches
             }
 
             // --- LOAL scanning when we have no lock ---
+            if (loalState == null) return;
+
+            float now = Time.timeSinceLevelLoad;
+            float budget = Plugin.LOALSearchTime.Value;
+
+            // Lock was lost while the missile is still tracked (terrain mask, target death,
+            // flare resolving): re-arm the search window so the missile re-acquires instead of
+            // drifting ballistically. Once the budget is spent the state goes Inactive and
+            // vanilla behaviour takes over.
+            if (loalState.IsLocked && !loalState.OnLockLost(now, budget))
+            {
+                loalStates.Remove(id);
+                return;
+            }
+
+            if (!loalState.IsWithinSearchBudget(now, budget))
+                return;
+
             bool guidance = t.Field("guidance").GetValue<bool>();
             if (!guidance) return;
-
-            if (!loalSearchStart.ContainsKey(id)) return;
-
-            float searchElapsed = Mathf.Max(0f, Time.timeSinceLevelLoad - loalSearchStart[id]);
-            if (searchElapsed > Plugin.LOALSearchTime.Value) return;
 
             // Steer LOAL missiles toward the player's active locked target when present,
             // otherwise fall back to player view slaving.
@@ -755,10 +773,9 @@ namespace AIM9XMod.Patches
                 catch (Exception) { /* SceneSingleton not available */ }
             }
 
-            // Throttle scanning to every 0.25s
-            if (!lastScanTime.ContainsKey(id)) lastScanTime[id] = 0f;
-            if (Time.timeSinceLevelLoad - lastScanTime[id] < 0.25f) return;
-            lastScanTime[id] = Time.timeSinceLevelLoad;
+            // Throttle candidate scans
+            if (!loalState.TryBeginScan(now))
+                return;
 
             // Get the flare evasion blacklist for this missile
             Dictionary<PersistentID, float> evadedLookup = null;
@@ -919,10 +936,10 @@ namespace AIM9XMod.Patches
 
                 missile.SetTarget(bestTarget);
 
-                // Remove from LOAL search — we have lock now
-                // Keep peakObservedIR and flareEvadedUnits for continued tracking
-                loalSearchStart.Remove(id);
-                lastScanTime.Remove(id);
+                // Seeker is locked: scanning goes idle but the state stays armed so a later
+                // lock loss (terrain mask, target death, flare resolving) can re-arm search.
+                // peakObservedIR and flareEvadedUnits are kept for continued tracking.
+                loalState.OnLockAcquired();
 
                 Plugin.Log.LogDebug(
                     $"[LOAL] Acquired lock on {bestTarget.unitName} at {bestScore:F1} score");
@@ -1038,9 +1055,17 @@ namespace AIM9XMod.Patches
 
                 flareEvadedUnits[missileId][__state.unitId] = thresholdIR;
 
-                // Re-enter LOAL search mode
-                if (!loalSearchStart.ContainsKey(missileId))
-                    loalSearchStart[missileId] = Time.timeSinceLevelLoad;
+                // Re-enter LOAL search mode: refresh the search budget so the missile gets
+                // a fresh window to re-acquire after the flare resolves.
+                LoalSearchState state;
+                if (loalStates.TryGetValue(missileId, out state))
+                    state.Begin(Time.timeSinceLevelLoad);
+                else
+                {
+                    state = new LoalSearchState();
+                    state.Begin(Time.timeSinceLevelLoad);
+                    loalStates[missileId] = state;
+                }
 
                 string mode = Plugin.UsePeakIRThreshold.Value ? "peak observed" : "at evasion";
                 Plugin.Log.LogDebug(
@@ -1077,10 +1102,13 @@ namespace AIM9XMod.Patches
             if (missile.disabled) return true;
 
             int id = missile.GetInstanceID();
-            if (!loalSearchStart.ContainsKey(id)) return true;
+            LoalSearchState state;
+            if (!loalStates.TryGetValue(id, out state) || state == null)
+                return true;
 
-            float searchElapsed = Mathf.Max(0f, Time.timeSinceLevelLoad - loalSearchStart[id]);
-            if (searchElapsed > Plugin.LOALSearchTime.Value)
+            float now = Time.timeSinceLevelLoad;
+            float budget = Plugin.LOALSearchTime.Value;
+            if (!state.IsWithinSearchBudget(now, budget))
             {
                 CleanupMissile(id);
                 return true;
@@ -1092,11 +1120,13 @@ namespace AIM9XMod.Patches
             // Engine off: check terminal conditions. If the missile is losing ground,
             // missed its target, or is too slow, it's no longer viable — allow
             // vanilla self-destruct.
-            bool losingGround = missile.LosingGround();
-            bool missedTarget = missile.MissedTarget();
             float selfDestructSpeed = t.Field("selfDestructAtSpeed").GetValue<float>();
-
-            if (losingGround || missedTarget || missile.speed < selfDestructSpeed)
+            if (LoalSearchState.SelfDestructAllowed(
+                    engineOn: false,
+                    losingGround: missile.LosingGround(),
+                    missedTarget: missile.MissedTarget(),
+                    speed: missile.speed,
+                    selfDestructSpeed: selfDestructSpeed))
             {
                 CleanupMissile(id);
                 return true;
