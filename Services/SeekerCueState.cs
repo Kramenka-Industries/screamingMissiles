@@ -112,6 +112,20 @@ namespace AIM9XMod.Services
             LoalCueByMissileId.Remove(missile.GetInstanceID());
         }
 
+        /// <summary>
+        /// Clear all static cue state. Called on scene changes: missile instance IDs are reused
+        /// across scenes and Time.unscaledTime restarts, so stale entries would otherwise leak
+        /// into the next mission as bogus LOAL cues or a pinned pre-launch cue.
+        /// </summary>
+        public static void Reset()
+        {
+            LoalCueByMissileId.Clear();
+            _prelaunchCue = default;
+            _hasPrelaunchCue = false;
+            _viewDirectionWorld = Vector3.forward;
+            _viewDirectionTimestamp = 0f;
+        }
+
         public static bool TryGetBestCue(out CueTargetInfo cue, float maxLoalCueAgeSeconds = 1.0f, float maxPrelaunchCueAgeSeconds = 0.35f)
         {
             PruneLoal(maxLoalCueAgeSeconds);

@@ -106,6 +106,57 @@ namespace AIM9XMod.Patches
             flareHandlers.Remove(id);
         }
 
+        private static float nextOwnerPruneTime;
+
+        /// <summary>
+        /// Drop per-missile and per-owner state at scene changes. Missiles that vanish with a
+        /// mission unload never raise UnitDisabled, and instance IDs are reused by the next
+        /// scene while Time.timeSinceLevelLoad restarts — a leftover entry would otherwise make
+        /// a brand-new missile look like it has been searching since before the scene started,
+        /// and inherit a stale preferred target and flare-evasion threshold.
+        /// </summary>
+        public static void ResetAllState()
+        {
+            loalSearchStart.Clear();
+            lastScanTime.Clear();
+            peakObservedIR.Clear();
+            flareEvadedUnits.Clear();
+            preferredTargetByMissileId.Clear();
+            flareSubscribedUnit.Clear();
+            flareHandlers.Clear();
+            nextPreferredTargetIndexByOwner.Clear();
+            nextOwnerPruneTime = 0f;
+        }
+
+        /// <summary>
+        /// Remove round-robin cursors for owners that no longer exist so the map does not grow
+        /// for the lifetime of the process.
+        /// </summary>
+        private static void PruneOwnerCursors()
+        {
+            if (nextPreferredTargetIndexByOwner.Count == 0)
+                return;
+
+            float now = Time.unscaledTime;
+            if (now < nextOwnerPruneTime)
+                return;
+            nextOwnerPruneTime = now + 10f;
+
+            if (nextPreferredTargetIndexByOwner.Count == 0)
+                return;
+
+            var stale = new List<PersistentID>();
+            foreach (var owner in nextPreferredTargetIndexByOwner.Keys)
+            {
+                Unit resolved;
+                if (!UnitRegistry.TryGetUnit(new PersistentID?(owner), out resolved) || resolved == null)
+                    stale.Add(owner);
+            }
+
+            for (int i = 0; i < stale.Count; i++)
+                nextPreferredTargetIndexByOwner.Remove(stale[i]);
+        }
+
         /// <summary>
         /// Get (and cache) the Action&lt;IRSource&gt; delegate bound to the seeker that vanilla
         /// subscribes to Unit.onAddIRSource. Delegates are compared by target+method, so a
@@ -366,6 +417,8 @@ namespace AIM9XMod.Patches
 
             if (validTargets.Count == 0)
                 return false;
+
+            PruneOwnerCursors();
 
             PersistentID ownerId = missile.owner.persistentID;
             int nextIndex;
@@ -662,7 +715,7 @@ namespace AIM9XMod.Patches
 
             if (!loalSearchStart.ContainsKey(id)) return;
 
-            float searchElapsed = Time.timeSinceLevelLoad - loalSearchStart[id];
+            float searchElapsed = Mathf.Max(0f, Time.timeSinceLevelLoad - loalSearchStart[id]);
             if (searchElapsed > Plugin.LOALSearchTime.Value) return;
 
             // Steer LOAL missiles toward the player's active locked target when present,
@@ -1026,7 +1079,7 @@ namespace AIM9XMod.Patches
             int id = missile.GetInstanceID();
             if (!loalSearchStart.ContainsKey(id)) return true;
 
-            float searchElapsed = Time.timeSinceLevelLoad - loalSearchStart[id];
+            float searchElapsed = Mathf.Max(0f, Time.timeSinceLevelLoad - loalSearchStart[id]);
             if (searchElapsed > Plugin.LOALSearchTime.Value)
             {
                 CleanupMissile(id);

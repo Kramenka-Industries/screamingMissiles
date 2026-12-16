@@ -188,9 +188,23 @@ namespace AIM9XMod
             HarmonyInstance = new Harmony(PluginGUID);
             HarmonyInstance.PatchAll();
 
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+
             _seekerCueService = gameObject.AddComponent<SeekerCueService>();
 
             Log.LogInfo($"ScreamingMissiles v{PluginVersion} loaded!");
+        }
+
+        /// <summary>
+        /// Missiles destroyed by a mission unload never raise UnitDisabled, and the next scene
+        /// reuses instance IDs while Time.timeSinceLevelLoad restarts. Clear all static
+        /// per-missile state and undo shared-asset edits whenever a scene loads.
+        /// </summary>
+        private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            Patches.LOALPatch.ResetAllState();
+            SeekerCueState.Reset();
+            Patches.OffBoresightPatch.RestoreAll();
         }
 
         private void OnDestroy()
@@ -201,6 +215,10 @@ namespace AIM9XMod
                 _seekerCueService = null;
             }
 
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+
+            Patches.LOALPatch.ResetAllState();
+            SeekerCueState.Reset();
             Patches.OffBoresightPatch.RestoreAll();
 
             HarmonyInstance?.UnpatchSelf();
