@@ -242,7 +242,7 @@ namespace AIM9XMod.Services
             float cueAngle = Mathf.Max(1f, Plugin.PrelaunchCueAngle.Value);
             var ownHq = ownAircraft != null ? ownAircraft.NetworkHQ : null;
 
-            float offBoresightAngle = Plugin.GetOffBoresightAngle(weaponInfo.name);
+            float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(weaponInfo));
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
 
             Unit bestUnit = null;
@@ -440,7 +440,7 @@ namespace AIM9XMod.Services
             if (ws == null || ws.WeaponInfo == null)
                 return false;
 
-            selectedMissileOffBoresightAngleDeg = Mathf.Max(1f, Plugin.GetOffBoresightAngle(ws.WeaponInfo.name));
+            selectedMissileOffBoresightAngleDeg = Mathf.Max(1f, Plugin.GetOffBoresightAngle(Plugin.WeaponKey(ws.WeaponInfo)));
             viewedOffBoresightAngleDeg = Vector3.Angle(ownAircraft.transform.forward, viewDir.normalized);
 
             return viewedOffBoresightAngleDeg <= selectedMissileOffBoresightAngleDeg;
@@ -484,7 +484,7 @@ namespace AIM9XMod.Services
             if (maxAssignable <= 0)
                 return null;
 
-            float offBoresightAngle = Plugin.GetOffBoresightAngle(ws.WeaponInfo.name);
+            float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(ws.WeaponInfo));
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
             Vector3 ownPosition = ownAircraft.transform.position;
             Vector3 ownForward = ownAircraft.transform.forward;
@@ -650,7 +650,7 @@ namespace AIM9XMod.Services
             if (ws == null || ws.WeaponInfo == null)
                 return false;
 
-            float offBoresightAngle = Plugin.GetOffBoresightAngle(ws.WeaponInfo.name);
+            float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(ws.WeaponInfo));
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
             return Vector3.Angle(ownAircraft.transform.forward, toTarget) <= offBoresightAngle;
         }

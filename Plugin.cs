@@ -201,13 +201,74 @@ namespace AIM9XMod
                 _seekerCueService = null;
             }
 
+            Patches.OffBoresightPatch.RestoreAll();
+
             HarmonyInstance?.UnpatchSelf();
             Instance = null;
         }
 
+        private static readonly System.Collections.Generic.HashSet<string> WarnedUnknownWeapons
+            = new System.Collections.Generic.HashSet<string>();
+
+        /// <summary>
+        /// Build the identifier used for missile-family lookups from a WeaponInfo asset.
+        /// Combines the asset name ("AAM1_info") with the display name ("MMR-S3") so both
+        /// stock and modded entries resolve regardless of which field carries the token.
+        /// </summary>
+        public static string WeaponKey(WeaponInfo info)
+        {
+            if (info == null)
+                return string.Empty;
+
+            if (string.IsNullOrWhiteSpace(info.weaponName))
+                return info.name;
+
+            return info.name + " " + info.weaponName;
+        }
+
+        /// <summary>
+        /// Build the identifier used for missile-family lookups from a spawned missile.
+        /// Prefers the weapon info because the GameObject name can carry a "(Clone)" suffix
+        /// or be renamed by other mods.
+        /// </summary>
+        public static string WeaponKey(Missile missile)
+        {
+            if (missile == null)
+                return string.Empty;
+
+            WeaponInfo info = null;
+            try { info = missile.GetWeaponInfo(); }
+            catch (System.Exception) { }
+
+            string key = WeaponKey(info);
+            if (!string.IsNullOrWhiteSpace(key))
+                return key;
+
+            return missile.name;
+        }
+
+        /// <summary>
+        /// Resolve the missile family for an identifier, warning once per unrecognized name so
+        /// silent IRM-S1 fallbacks are visible in the log.
+        /// </summary>
+        public static MissileType ResolveType(string weaponName)
+        {
+            MissileType type;
+            if (MissileTypeResolver.TryResolve(weaponName, out type))
+                return type;
+
+            if (!string.IsNullOrWhiteSpace(weaponName) && WarnedUnknownWeapons.Add(weaponName))
+            {
+                Log?.LogWarning(
+                    $"[TypeMap] Unrecognized IR weapon '{weaponName}' — falling back to IRM-S1 tuning.");
+            }
+
+            return MissileType.IRM_S1;
+        }
+
         public static float GetOffBoresightAngle(string weaponName)
         {
-            switch (MissileTypeResolver.Resolve(weaponName))
+            switch (ResolveType(weaponName))
             {
                 case MissileType.IRM_S2:
                     return OffBoresightAngle_S2.Value;
@@ -220,7 +281,7 @@ namespace AIM9XMod
 
         public static float GetFiringGateAngle(string weaponName)
         {
-            switch (MissileTypeResolver.Resolve(weaponName))
+            switch (ResolveType(weaponName))
             {
                 case MissileType.IRM_S2:
                     return FiringGateAngle_S2.Value;
@@ -231,9 +292,57 @@ namespace AIM9XMod
             }
         }
 
+        public static float GetMaxTurnRate(string weaponName)
+        {
+            switch (ResolveType(weaponName))
+            {
+                case MissileType.IRM_S2:
+                    return MissileMaxTurnRate_S2.Value;
+                case MissileType.MMR_S3:
+                    return MissileMaxTurnRate_MMR.Value;
+                default:
+                    return MissileMaxTurnRate_IR1.Value;
+            }
+        }
+
+        public static float GetFlareRejection(string weaponName)
+        {
+            switch (ResolveType(weaponName))
+            {
+                case MissileType.IRM_S2:
+                    return FlareRejection_S2.Value;
+                case MissileType.MMR_S3:
+                    return FlareRejection_MMR.Value;
+                default:
+                    return FlareRejection_IR1.Value;
+            }
+        }
+
+        public static void GetMotorTuning(string weaponName, out float thrust, out float burnTime, out float fuelMass)
+        {
+            switch (ResolveType(weaponName))
+            {
+                case MissileType.IRM_S2:
+                    thrust = Thrust_S2.Value;
+                    burnTime = Burn_S2.Value;
+                    fuelMass = Fuel_S2.Value;
+                    return;
+                case MissileType.MMR_S3:
+                    thrust = Thrust_MMR.Value;
+                    burnTime = Burn_MMR.Value;
+                    fuelMass = Fuel_MMR.Value;
+                    return;
+                default:
+                    thrust = Thrust_IR1.Value;
+                    burnTime = Burn_IR1.Value;
+                    fuelMass = Fuel_IR1.Value;
+                    return;
+            }
+        }
+
         public static bool IsLoalEnabledForMissile(string weaponName)
         {
-            return EnableLOAL.Value && MissileTypeResolver.Resolve(weaponName) == MissileType.MMR_S3;
+            return EnableLOAL.Value && ResolveType(weaponName) == MissileType.MMR_S3;
         }
     }
 }

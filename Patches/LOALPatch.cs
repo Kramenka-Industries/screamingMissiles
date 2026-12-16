@@ -295,7 +295,7 @@ namespace AIM9XMod.Patches
 
             Vector3 ownerForward = missile.owner.transform.forward;
             Vector3 ownerPosition = missile.owner.transform.position;
-            float offBoresightAngle = Plugin.GetOffBoresightAngle(missile.name);
+            float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(missile));
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
 
             Vector3 toTarget = candidateTarget.transform.position - ownerPosition;
@@ -323,7 +323,7 @@ namespace AIM9XMod.Patches
 
             var validTargets = new List<Unit>(hudTargets.Count);
 
-            float offBoresightAngle = Plugin.GetOffBoresightAngle(missile.name);
+            float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(missile));
             offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
 
             Vector3 ownerForward = missile.owner.transform.forward;
@@ -529,7 +529,7 @@ namespace AIM9XMod.Patches
                 return;
             }
 
-            if (!Plugin.IsLoalEnabledForMissile(missile.name))
+            if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
                 return;
 
             int id = missile.GetInstanceID();
@@ -564,7 +564,7 @@ namespace AIM9XMod.Patches
                 Vector3 toTarget = targetUnit.transform.position - missile.transform.position;
                 float angle = Vector3.Angle(missile.transform.forward, toTarget);
 
-                float offBoresightAngle = Plugin.GetOffBoresightAngle(missile.name);
+                float offBoresightAngle = Plugin.GetOffBoresightAngle(Plugin.WeaponKey(missile));
                 offBoresightAngle = Mathf.Max(1f, offBoresightAngle);
 
                 if (angle > offBoresightAngle)
@@ -604,7 +604,7 @@ namespace AIM9XMod.Patches
                 Plugin.Log.LogWarning("[LOAL] IRSeeker_Seek_Postfix: Traverse failed to resolve 'missile' field — skipping LOAL scan.");
                 return;
             }
-            if (!Plugin.IsLoalEnabledForMissile(missile.name))
+            if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
                 return;
             if (missile.disabled) return;
 
@@ -888,7 +888,7 @@ namespace AIM9XMod.Patches
             if (missile == null)
                 return true;
 
-            if (!Plugin.IsLoalEnabledForMissile(missile.name))
+            if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
                 return true;
 
             var targetUnit = t.Field("targetUnit").GetValue<Unit>();
@@ -925,7 +925,7 @@ namespace AIM9XMod.Patches
                 Plugin.Log.LogWarning("[LOAL] IRSeeker_OnTargetFlare_Postfix: Traverse failed to resolve 'missile' field — skipping flare evasion tracking.");
                 return;
             }
-            if (!Plugin.IsLoalEnabledForMissile(missile.name))
+            if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
                 return;
 
             var currentIRTarget = t.Field("IRTarget").GetValue<IRSource>();
@@ -993,7 +993,7 @@ namespace AIM9XMod.Patches
                 Plugin.Log.LogWarning("[LOAL] IRSeeker_SlowChecks_Prefix: Traverse failed to resolve 'missile' field — allowing vanilla SlowChecks.");
                 return true;
             }
-            if (!Plugin.IsLoalEnabledForMissile(missile.name))
+            if (!Plugin.IsLoalEnabledForMissile(Plugin.WeaponKey(missile)))
                 return true;
             if (missile.disabled) return true;
 

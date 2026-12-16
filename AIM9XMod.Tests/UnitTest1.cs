@@ -67,10 +67,21 @@ public class MissileTypeResolverTests
     [Theory]
     [InlineData("AAM1", MissileType.MMR_S3)]
     [InlineData("AAM1_Custom", MissileType.MMR_S3)]
+    [InlineData("AAM1(Clone)", MissileType.MMR_S3)]
+    [InlineData("AAM1_info", MissileType.MMR_S3)]
+    [InlineData("AAM1_info MMR-S3", MissileType.MMR_S3)]
+    [InlineData("P_AAM1_info", MissileType.MMR_S3)]
     [InlineData("MMR-S3 Variant", MissileType.MMR_S3)]
     [InlineData("AAM3", MissileType.IRM_S2)]
+    [InlineData("AAM3_Clone", MissileType.IRM_S2)]
+    [InlineData("AAM3_info", MissileType.IRM_S2)]
+    [InlineData("AAM3_single_stealth", MissileType.IRM_S2)]
     [InlineData("IRM-S2 tuned", MissileType.IRM_S2)]
     [InlineData("SAM_IR1", MissileType.IRM_S1)]
+    [InlineData("SAM_IR1(Clone)", MissileType.IRM_S1)]
+    [InlineData("info_SAM_IR1", MissileType.IRM_S1)]
+    [InlineData("IRMS1_triple", MissileType.IRM_S1)]
+    [InlineData("IRM-S1 Emplacement", MissileType.IRM_S1)]
     [InlineData("", MissileType.IRM_S1)]
     public void Resolve_MapsWeaponNamesToMissileTypes(string weaponName, MissileType expected)
     {
@@ -78,4 +89,25 @@ public class MissileTypeResolverTests
         Assert.Equal(expected, type);
     }
 
+    [Theory]
+    [InlineData("MissileUI(Clone)")]
+    [InlineData("AAM2")]
+    [InlineData("AGM1")]
+    [InlineData("")]
+    public void TryResolve_ReportsUnknownNames(string weaponName)
+    {
+        MissileType type;
+        Assert.False(MissileTypeResolver.TryResolve(weaponName, out type));
+    }
+
+    [Theory]
+    [InlineData("AAM1", MissileType.MMR_S3)]
+    [InlineData("AAM3_info", MissileType.IRM_S2)]
+    [InlineData("info_SAM_IR1", MissileType.IRM_S1)]
+    public void TryResolve_ReportsKnownNames(string weaponName, MissileType expected)
+    {
+        MissileType type;
+        Assert.True(MissileTypeResolver.TryResolve(weaponName, out type));
+        Assert.Equal(expected, type);
+    }
 }

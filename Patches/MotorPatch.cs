@@ -1,8 +1,5 @@
 using System;
 using System.Reflection;
-using BepInEx;
-using BepInEx.Configuration;
-using BepInEx.Logging;
 using HarmonyLib;
 
 namespace AIM9XMod.Patches
@@ -42,24 +39,17 @@ namespace AIM9XMod.Patches
             if (motor == null)
                 return;
 
-            float newThrust = Plugin.Thrust_IR1.Value;
-            float newBurn = Plugin.Burn_IR1.Value;
-            float newFuel = Plugin.Fuel_IR1.Value;
-            if (__instance.name.Equals("AAM3")) {
-                newThrust = Plugin.Thrust_S2.Value;
-                newBurn = Plugin.Burn_S2.Value;
-                newFuel = Plugin.Fuel_S2.Value;
-            } else if (__instance.name.Equals("AAM1")) {
-                newThrust = Plugin.Thrust_MMR.Value;
-                newBurn = Plugin.Burn_MMR.Value;
-                newFuel = Plugin.Fuel_MMR.Value;
-            }
+            string weaponKey = Plugin.WeaponKey(__instance);
+            float newThrust;
+            float newBurn;
+            float newFuel;
+            Plugin.GetMotorTuning(weaponKey, out newThrust, out newBurn, out newFuel);
 
             float oThrust = ThrustRef(motor);
             float oBurn = BurnTimeRef(motor);
             float oFuel = FuelMassRef(motor);
-            Plugin.Log?.LogInfo(
-                    $"{__instance.name} motor Thrust {oThrust}->{newThrust}, BurnTime {oBurn}->{newBurn}, FuelMass {oFuel}->{newFuel}");
+            Plugin.Log?.LogDebug(
+                    $"[Motor] {weaponKey} Thrust {oThrust}->{newThrust}, BurnTime {oBurn}->{newBurn}, FuelMass {oFuel}->{newFuel}");
 
             ThrustRef(motor) = newThrust;
             BurnTimeRef(motor) = newBurn;
